@@ -1,8 +1,8 @@
 (function () {
 'use strict';
 // Interface. Re-renderiza a tela a cada mudança de estado.
-const { ACTIONS, CARD_TYPES, MIN_PLAYERS, MODES, MUST_COUP_AT } = window.JogoEngine;
-const { HostSession, ClientSession, HOST_ID, loadSavedHost, clearSavedHost } = window.JogoNet;
+const { ACTIONS, VARIANTS, cardTypesFor, MIN_PLAYERS, MODES, MUST_COUP_AT } = window.JogoEngine;
+const { HostSession, ClientSession, HOST_ID, loadSavedHost, clearSavedHost, loadSavedClient, saveClient, clearSavedClient } = window.JogoNet;
 const { CHARS, face, back } = window.JogoCards;
 
 const $app = document.getElementById('app');
@@ -35,11 +35,6 @@ const store = {
   get(k) { try { return localStorage.getItem(k); } catch { return null; } },
   set(k, v) { try { localStorage.setItem(k, v); } catch { /* ignora */ } },
 };
-const sstore = {
-  get(k) { try { return JSON.parse(sessionStorage.getItem(k) || 'null'); } catch { return null; } },
-  set(k, v) { try { sessionStorage.setItem(k, JSON.stringify(v)); } catch { /* ignora */ } },
-  del(k) { try { sessionStorage.removeItem(k); } catch { /* ignora */ } },
-};
 
 let toastTimer;
 function toast(msg, ok = false) {
@@ -49,6 +44,10 @@ function toast(msg, ok = false) {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => { $toast.hidden = true; }, 3500);
 }
+
+// Personagens da partida atual (ou do modo escolhido na sala).
+const activeTypes = () => ui.view?.cardTypes ?? cardTypesFor(ui.lobby?.settings.variant);
+const blockersOf = (action) => ACTIONS[action].blockedBy.filter((t) => activeTypes().includes(t));
 
 const nameOf = (id) => ui.view?.players.find((p) => p.id === id)?.name ?? ui.lobby?.players.find((p) => p.id === id)?.name ?? '?';
 const charName = (t) => CHARS[t]?.name ?? t;
@@ -64,9 +63,12 @@ function callbacks() {
       if (stepChanged) {
         ui.exchangeSel = [];
         ui.exchangeOpen = false;
-        if (ui.modal) { closeModal(); if (view) toast('A situação mudou na mesa.'); }
+        if (ui.modal && !ui.modal.persistent) { closeModal(); if (view) toast('A situação mudou na mesa.'); }
       }
       ui.busy = false;
+      ui.lobbyAt = Date.now();
+      if (view && ui.session?.role === 'client') saveClient(ui.session.code, ui.session.name);
+      cardSwapNotice(view);
       notifyEvents(view);
       ui.deltas = {};
       if (view && ui.view) {
@@ -80,6 +82,7 @@ function callbacks() {
       ui.deadline = msLeft != null ? Date.now() + msLeft : null;
       render();
       if (ui.sheet === 'history') refreshHistory();
+      if (ui.sheet === 'settings') openSettings();
       if (stepChanged && myTask(view)) attention();
     },
     onStatus(st) {
@@ -94,7 +97,9 @@ function callbacks() {
     },
     onRejected(msg) {
       toast(msg);
-      sstore.del('esdp3.client');
+      clearSavedClient();
+      closeModal(true);
+      if (ui.sheet) closeRules();
       resetToHome();
     },
   };
@@ -106,6 +111,7 @@ function hostGame(saved = null) {
   ui.session = new HostSession({ name, saved, ...callbacks() });
   ui.session.start();
   setUrlCode(ui.session.code);
+  armBackGuard();
   ui.session.publish();
 }
 
@@ -114,9 +120,11 @@ function joinGame(code, name) {
   if (code.length < 4) return toast('Digite o código da sala.');
   if (!name) return;
   ui.session = new ClientSession({ code, name, ...callbacks() });
-  sstore.set('esdp3.client', { code, name });
+  saveClient(code, name);
+  try { sessionStorage.setItem('esdp3.tab', code); } catch { /* ignora */ }
   ui.session.start();
   setUrlCode(code);
+  armBackGuard();
   render();
 }
 
@@ -126,27 +134,73 @@ function resetToHome() {
   ui.view = null;
   ui.status = { state: 'offline', message: null };
   setUrlCode(null);
+  try { history.replaceState(null, '', location.href); } catch { /* ignora */ }
   render();
 }
 
-function leave() {
+// Sair de verdade (sem perguntar). Use askLeave() para pedir confirmação.
+function leaveNow() {
   if (!ui.session) return;
-  if (ui.session.role === 'host') {
-    if (!confirm('Encerrar a sala para todos?')) return;
-    ui.session.close();
-  } else {
-    if (ui.view && ui.view.phase !== 'gameOver' && !confirm('Sair da partida?')) return;
-    ui.session.leave();
-    sstore.del('esdp3.client');
-  }
+  if (ui.session.role === 'host') ui.session.close();
+  else { ui.session.leave(); clearSavedClient(); try { sessionStorage.removeItem('esdp3.tab'); } catch { /* ignora */ } }
+  closeModal(true);
+  if (ui.sheet) closeRules();
   resetToHome();
+}
+
+function askLeave() {
+  if (!ui.session) return;
+  const host = ui.session.role === 'host';
+  const playing = ui.view && ui.view.phase !== 'gameOver';
+  if (!ui.lobby) return leaveNow(); // ainda conectando: nada a perder
+  ask({
+    title: host ? 'Encerrar a sala?' : playing ? 'Sair da partida?' : 'Sair da sala?',
+    body: host
+      ? `<p>A sala fecha para <b>todos</b> os jogadores${playing ? ' e a partida em andamento acaba' : ''}.</p>`
+      : playing
+        ? '<p class="warn">⚠️ Se sair, você <b>perde suas cartas</b> e não volta mais para esta partida. A mesa continua sem você.</p><p class="muted small">Caiu a internet ou fechou sem querer? Não precisa sair: é só abrir o link de novo que você volta para o seu lugar.</p>'
+        : '<p>Você sai da sala. Dá para entrar de novo com o código enquanto a partida não começar.</p>',
+    confirm: host ? 'Encerrar sala' : 'Sair',
+    cancel: 'Continuar jogando',
+    danger: true,
+    onYes: leaveNow,
+  });
 }
 
 function setUrlCode(code) {
   const url = new URL(location.href);
   if (code) url.searchParams.set('sala', code); else url.searchParams.delete('sala');
-  history.replaceState(null, '', url);
+  history.replaceState(history.state, '', url);
 }
+
+// ---------- proteção contra sair sem querer ----------
+// O botão "voltar" do celular/navegador cai numa entrada extra do histórico:
+// em vez de sair, abrimos a confirmação.
+
+function armBackGuard() {
+  if (!ui.session || history.state?.esdpGuard) return;
+  try { history.pushState({ esdpGuard: true }, '', location.href); } catch { /* ignora */ }
+}
+
+window.addEventListener('popstate', () => {
+  if (!ui.session) return;
+  armBackGuard();
+  // Voltar fecha o que estiver aberto em cima da mesa; só depois pergunta se quer sair.
+  if (ui.modal) return closeModal(true);
+  if (ui.sheet) return closeRules();
+  if (noticeState.open) return showNextNotice();
+  askLeave();
+});
+
+// Em alguns celulares a entrada extra só "pega" depois de um toque na página.
+document.addEventListener('pointerdown', armBackGuard, { capture: true });
+
+window.addEventListener('beforeunload', (e) => {
+  if (!ui.session || !ui.lobby) return;
+  if (ui.session.role !== 'host' && !(ui.view && ui.view.phase !== 'gameOver')) return;
+  e.preventDefault();
+  e.returnValue = '';
+});
 
 function readName() {
   const el = document.getElementById('name');
@@ -197,6 +251,7 @@ function shareLink() {
 
 function render() {
   document.body.classList.toggle('in-game', !!(ui.session && ui.lobby && ui.view));
+  if (!ui.view) document.title = 'EuSouDuquePego3';
   if (!ui.session) return renderHome();
   if (!ui.lobby) return renderConnecting();
   if (!ui.view) return renderLobby();
@@ -213,7 +268,8 @@ function renderConnecting() {
     <h1 class="logo" aria-label="EuSouDuquePego3"><span>EuSou</span><span class="logo-duque">Duque</span><span>Pego<b>3</b></span></h1>
     <div class="panel stack">
       <p>${st.state === 'erro' ? esc(st.message) : 'Conectando à sala…'}</p>
-      <button class="block" data-do="leave">Voltar</button>
+      ${st.state === 'lento' ? `<p class="muted small">${esc(st.message)}</p>` : ''}
+      <button class="block" data-do="leaveNow">Voltar</button>
     </div>`;
 }
 
@@ -221,6 +277,7 @@ function renderHome() {
   const params = new URLSearchParams(location.search);
   const code = params.get('sala') || '';
   const saved = loadSavedHost();
+  const savedClient = (() => { const c = loadSavedClient(); return c && c.code !== saved?.code ? c : null; })();
   const name = store.get('esdp3.name') || '';
   $app.innerHTML = `
     <div class="hero">
@@ -229,6 +286,13 @@ function renderHome() {
       <p class="muted">Blefe, intriga e influência. De 2 a 15 jogadores, cada um no seu celular.</p>
       ${rulesButton()}
     </div>
+    ${savedClient ? `
+    <div class="panel stack urgent">
+      <h2>Voltar para a partida</h2>
+      <p class="muted small">Você estava na sala <b>${esc(savedClient.code)}</b> como <b>${esc(savedClient.name)}</b>.</p>
+      <button class="primary block" data-do="rejoin">Voltar para a sala ${esc(savedClient.code)}</button>
+      <button class="ghost block small" data-do="forgetClient">Não quero voltar</button>
+    </div>` : ''}
     <div class="panel stack">
       <div>
         <label for="name">Seu nome</label>
@@ -271,6 +335,7 @@ function renderLobby() {
       </div>
       <div class="linkbox">${esc(shareLink())}</div>
       ${location.protocol === 'file:' ? '<p class="muted small">⚠️ Você abriu o jogo direto do arquivo, então este link só funciona neste computador. Depois de publicar no GitHub Pages, o link funciona para todos.</p>' : ''}
+      <p class="muted small">📶 Alguém não consegue entrar estando no mesmo Wi-Fi? Peça para essa pessoa usar os dados móveis (alguns roteadores bloqueiam a ligação entre aparelhos).</p>
     </div>
     <div class="panel">
       <h2>Jogadores (${l.players.length}/${mode.max})</h2>
@@ -280,7 +345,7 @@ function renderLobby() {
             ${avatar(p.id, p.name)}
             <span class="dot ${p.connected ? '' : 'off'}"></span>
             <span class="grow">${esc(p.name)}${p.id === l.hostId ? ' <span class="muted small">(anfitrião)</span>' : ''}${p.id === ui.session.playerId ? ' <span class="muted small">(você)</span>' : ''}</span>
-            ${isHost && p.id !== HOST_ID ? `<button class="ghost small" data-do="kick" data-id="${p.id}">Remover</button>` : ''}
+            ${isHost && p.id !== HOST_ID ? `<button class="ghost small" data-do="kick" data-id="${p.id}">Expulsar</button>` : ''}
           </li>`).join('')}
       </ul>
     </div>
@@ -297,6 +362,16 @@ function renderLobby() {
             : 'Regras oficiais: 3 cópias de cada carta (4 com 7–8 jogadores, 5 com 9–10).'}</p>
         </div>
         <div>
+          <label for="variant">Personagens</label>
+          <select id="variant" data-change="variant">
+            <option value="classico" ${l.settings.variant !== 'inquisidor' ? 'selected' : ''}>Clássico · com Embaixador</option>
+            <option value="inquisidor" ${l.settings.variant === 'inquisidor' ? 'selected' : ''}>Inquisidor · no lugar do Embaixador</option>
+          </select>
+          <p class="muted small" style="margin-top:6px">${l.settings.variant === 'inquisidor'
+            ? '🔍 O Inquisidor troca 1 carta com o baralho ou examina uma carta de outro jogador (e pode mandá-lo trocar). Também bloqueia Extorsão.'
+            : 'O Embaixador compra 2 cartas do baralho e escolhe com quais fica. Também bloqueia Extorsão.'}</p>
+        </div>
+        <div>
           <label for="timer">Tempo para responder (duvidar/bloquear)</label>
           <select id="timer" data-change="timer">
             ${[[0, 'Sem limite'], [10, '10 segundos'], [15, '15 segundos'], [20, '20 segundos'], [30, '30 segundos']]
@@ -309,20 +384,20 @@ function renderLobby() {
         </button>
       </div>` : `
       <div class="panel"><p class="muted">Aguardando o anfitrião começar a partida…</p>
-      <p class="muted small">Modo ${mode.name}</p>
-      ${l.settings.responseSeconds ? `<p class="muted small">Tempo para responder: ${l.settings.responseSeconds}s</p>` : ''}</div>`}
-    <button class="ghost block" data-do="leave">${isHost ? 'Encerrar sala' : 'Sair da sala'}</button>`;
+      <p class="muted small">Modo ${mode.name}${l.settings.variant === 'inquisidor' ? ' · com Inquisidor 🔍' : ''}</p>
+      ${l.settings.responseSeconds ? `<p class="muted small">Tempo para responder: ${l.settings.responseSeconds}s</p>` : ''}</div>`}`;
 }
 
 function topbar() {
   const st = ui.status.state;
-  const label = { online: 'Conectado', conectando: 'Conectando…', reconectando: 'Reconectando…', erro: 'Erro de conexão', offline: 'Offline' }[st] || st;
+  const label = { online: 'Conectado', conectando: 'Conectando…', reconectando: 'Reconectando…', lento: 'Conexão lenta…', erro: 'Erro de conexão', offline: 'Offline' }[st] || st;
   return `<div class="topbar">
     <span>Sala <b>${esc(ui.lobby.code)}</b>${ui.view ? ` · Turno ${ui.view.turnNumber}` : ''}
       <span class="dot ${st === 'online' ? '' : 'off'}" title="${label}"></span></span>
     <span class="topbar-btns">
       ${ui.view ? '<button class="ghost rules-btn" data-do="history" aria-label="Histórico da partida">📜 Histórico</button>' : ''}
       ${rulesButton('Cartas')}
+      <button class="ghost rules-btn icon-btn" data-do="settings" aria-label="Configurações e sair">⚙️</button>
     </span>
   </div>`;
 }
@@ -340,7 +415,10 @@ function myTask(v) {
   if (o.actions) return 'Sua vez! Escolha uma ação';
   if (o.reveal) return 'Escolha uma carta para perder';
   if (o.exchange) return 'Escolha com quais cartas ficar';
+  if (o.examineShow) return `${nameOf(pd.actor)} (Inquisidor) quer ver uma carta sua`;
+  if (o.examineDecide) return `Decida: ${nameOf(o.examineDecide.target)} fica com a carta ou troca?`;
   if (o.respond) {
+    if (v.phase === 'challengeAction' && o.respond.early) return `Você é o alvo! ${nameOf(pd.actor)} diz: “${claimText(ACTIONS[pd.action].claim)}”`;
     if (v.phase === 'challengeAction') return `${nameOf(pd.actor)} diz: “${claimText(ACTIONS[pd.action].claim)}”. Você acredita?`;
     if (v.phase === 'challengeBlock') return `${nameOf(pd.blocker)} bloqueou. Você acredita?`;
     if (v.phase === 'block') return pd.target === v.you ? 'Você é o alvo! Vai bloquear?' : 'Quer bloquear?';
@@ -354,22 +432,25 @@ function situation(v) {
   const action = pd ? ACTIONS[pd.action] : null;
   const actor = pd ? `<b>${esc(nameOf(pd.actor))}</b>` : '';
   const target = pd?.target ? ` em <b>${esc(nameOf(pd.target))}</b>` : '';
-  const waiting = pd?.waitingFor?.length ? `<p class="muted small">Aguardando: ${pd.waitingFor.map((id) => esc(id === v.you ? 'você' : nameOf(id))).join(', ')}</p>` : '';
+  const waitIds = [...(pd?.waitingFor || []), ...(pd?.loser ? [pd.loser] : []), ...(v.phase === 'exchange' || v.phase === 'examineDecide' ? [pd.actor] : []), ...(v.phase === 'examineChoose' ? [pd.target] : []), ...(v.phase === 'action' ? [v.turn] : [])];
+  const away = waitIds.filter((id) => id !== v.you && !connected(id));
+  const awayNote = away.length ? `<p class="muted small">📴 ${away.map((id) => esc(nameOf(id))).join(', ')} caiu. Se não voltar em ${Math.round((ui.lobby?.awayGraceMs ?? 30000) / 1000)}s, a jogada é feita automaticamente${ui.session.role === 'host' ? ' (ou expulse em ⚙️)' : ''}.</p>` : '';
+  const waiting = (pd?.waitingFor?.length ? `<p class="muted small">Aguardando: ${pd.waitingFor.map((id) => esc(id === v.you ? 'você' : nameOf(id))).join(', ')}</p>` : '') + awayNote;
   const claimLine = (who, type, what) => `${who} diz: <span class="claim">“${claimText(type)}”</span> ${what}`;
 
   switch (v.phase) {
     case 'action':
-      return { card: null, html: `<p>${v.turn === v.you ? '<b>Sua vez</b> de' : `Vez de <b>${esc(nameOf(v.turn))}</b>`} escolher uma ação.</p>` };
+      return { card: null, html: `<p>${v.turn === v.you ? '<b>Sua vez</b> de' : `Vez de <b>${esc(nameOf(v.turn))}</b>`} escolher uma ação.</p>${awayNote}` };
     case 'challengeAction':
       return {
         card: action.claim,
-        html: `<p>${claimLine(actor, action.claim, `e quer <b>${action.name}</b>${target}.`)}</p><p class="muted small">Alguém duvida?</p>${waiting}`,
+        html: `<p>${claimLine(actor, action.claim, `e quer <b>${action.name}</b>${target}.`)}</p><p class="muted small">Alguém duvida?</p>${pd.myPreBlock ? `<p class="early-note">🛡 Você já declarou bloqueio com ${art(pd.myPreBlock)} ${charName(pd.myPreBlock)}. Ele entra sozinho se a ação seguir.</p>` : ''}${waiting}`,
       };
     case 'block':
       return {
         card: action.claim,
         html: `<p>${actor} vai usar <b>${action.name}</b>${target}.</p>
-          <p class="muted small">${action.blockedBy.map(charName).join(' ou ')} pode bloquear${action.anyoneCanBlock ? ' (qualquer jogador)' : ''}.</p>${waiting}`,
+          <p class="muted small">${blockersOf(pd.action).map(charName).join(' ou ')} pode bloquear${action.anyoneCanBlock ? ' (qualquer jogador)' : ''}.</p>${waiting}`,
       };
     case 'challengeBlock':
       return {
@@ -377,9 +458,13 @@ function situation(v) {
         html: `<p>${claimLine(`<b>${esc(nameOf(pd.blocker))}</b>`, pd.blockClaim, `e bloqueia <b>${action.name}</b> de ${actor}.`)}</p><p class="muted small">Alguém duvida do bloqueio?</p>${waiting}`,
       };
     case 'loseInfluence':
-      return { card: null, html: `<p><b>${esc(nameOf(pd.loser))}</b> vai perder uma influência (${esc(pd.lossReason)}).</p>` };
+      return { card: null, html: `<p><b>${esc(nameOf(pd.loser))}</b> vai perder uma influência (${esc(pd.lossReason)}).</p>${awayNote}` };
     case 'exchange':
-      return { card: 'embaixador', html: `<p>${actor} está escolhendo cartas com o Embaixador.</p>` };
+      return { card: action.claim, html: `<p>${actor} está escolhendo cartas com ${art(action.claim)} ${charName(action.claim)}.</p>${awayNote}` };
+    case 'examineChoose':
+      return { card: 'inquisidor', html: `<p><b>${esc(nameOf(pd.target))}</b> está escolhendo qual carta mostrar para ${actor} (Inquisidor).</p>${awayNote}` };
+    case 'examineDecide':
+      return { card: 'inquisidor', html: `<p>${actor} está vendo, em segredo, uma carta de <b>${esc(nameOf(pd.target))}</b> e decide se ela fica ou é trocada.</p>${awayNote}` };
     case 'gameOver':
       return { card: null, html: `<p>🏆 <b>${esc(nameOf(v.winner))}</b> venceu a partida!</p>` };
   }
@@ -410,10 +495,12 @@ function seat(v, p, nextId) {
   const isMe = p.id === v.you;
   const live = v.phase !== 'gameOver';
   let tag = '';
-  if (!p.alive) tag = 'eliminado';
+  if (p.left) tag = 'saiu';
+  else if (!p.alive) tag = 'eliminado';
   else if (!connected(p.id)) tag = 'desconectado';
   else if (live && p.id === v.turn) tag = 'na vez';
-  else if (pd?.waitingFor?.includes(p.id) || pd?.loser === p.id) tag = 'pensando…';
+  else if (pd?.waitingFor?.includes(p.id) || pd?.loser === p.id
+    || (v.phase === 'examineChoose' && pd.target === p.id) || (v.phase === 'examineDecide' && pd.actor === p.id)) tag = 'pensando…';
   else if (live && p.id === nextId) tag = 'próximo';
   const targeted = live && pd?.target === p.id && v.phase !== 'action';
   const delta = ui.deltas[p.id];
@@ -485,8 +572,6 @@ function renderGame() {
     </div>
 
     ${promptPanel(v, me)}
-
-    <button class="ghost block leave-btn" data-do="leave">${ui.session.role === 'host' ? 'Encerrar sala' : 'Sair da partida'}</button>
     ${floatingHand(v, me)}`;
   tickTimer();
 }
@@ -496,26 +581,22 @@ function connected(id) {
 }
 
 const GENERAL = {
-  renda: { gain: '+1', note: 'ninguém bloqueia' },
-  ajuda: { gain: '+2', note: 'o Duque bloqueia' },
-  golpe: { gain: '−7', note: 'ninguém bloqueia' },
+  renda: { gain: '+1', note: '+1 · ninguém bloqueia' },
+  ajuda: { gain: '+2', note: '+2 · o Duque bloqueia' },
+  golpe: { gain: '−7', note: 'paga 7 · sem defesa' },
 };
 
-function actionCard(a) {
-  return `<button class="cardbtn" data-do="act" data-id="${a.id}" ${a.enabled ? '' : 'disabled'}>
-    ${face(a.claim, { size: 'sm', detail: false })}
-    <span class="cardbtn-label">${a.name}</span>
-    <span class="cardbtn-sub">${a.reason ? esc(a.reason) : CHARS[a.claim].short}</span>
-  </button>`;
-}
+const ACTION_SHORT = { trocarInq: 'troca 1 carta', examinar: 'espia 1 carta' };
 
-function generalTile(a, me) {
-  const g = GENERAL[a.id];
+// Toda ação vira uma carta: as livres (de todos) e as de personagem (blefáveis).
+function actionCard(a, me) {
+  const type = a.claim || a.id;
   const forced = a.id === 'golpe' && me.coins >= MUST_COUP_AT;
-  return `<button class="tile ${forced ? 'primary' : ''}" data-do="act" data-id="${a.id}" ${a.enabled ? '' : 'disabled'}>
-    <span class="tile-gain">${g.gain}</span>
-    <b>${a.name}</b>
-    <span class="tile-sub">${a.reason && !forced ? esc(a.reason) : forced ? 'obrigatório' : g.note}</span>
+  const sub = forced ? 'obrigatório!' : a.reason ? esc(a.reason) : a.claim ? (ACTION_SHORT[a.id] || CHARS[a.claim].short) : GENERAL[a.id].note;
+  return `<button class="cardbtn ${forced ? 'forced' : ''}" data-do="act" data-id="${a.id}" ${a.enabled ? '' : 'disabled'}>
+    ${face(type, { size: 'sm', detail: false })}
+    <span class="cardbtn-label">${a.name}</span>
+    <span class="cardbtn-sub">${sub}</span>
   </button>`;
 }
 
@@ -536,27 +617,37 @@ function promptPanel(v, me) {
     const general = o.actions.filter((a) => !a.claim);
     return `<div class="panel urgent ${busy}" id="task">
       <h2>Sua vez</h2>
-      <p class="muted small">Personagens: diga quem você é. Pode ser blefe!</p>
-      <div class="char-actions">${chars.map(actionCard).join('')}</div>
-      <p class="muted small" style="margin-top:12px">Ações gerais</p>
-      <div class="gen-actions">${general.map((a) => generalTile(a, me)).join('')}</div>
+      <div class="action-group">
+        <div class="group-head"><b>Ações livres</b><span>qualquer um usa · ninguém pode duvidar</span></div>
+        <div class="char-actions">${general.map((a) => actionCard(a, me)).join('')}</div>
+      </div>
+      <div class="action-group">
+        <div class="group-head"><b>Ações de personagem</b><span>diga quem você é · pode ser blefe!</span></div>
+        <div class="char-actions">${chars.map((a) => actionCard(a, me)).join('')}</div>
+      </div>
     </div>`;
   }
 
   if (o.respond) {
     const pd = v.pending;
     const blockCards = o.respond.blockCards;
-    const passLabel = v.phase === 'block' ? 'Não bloquear' : v.phase === 'challengeBlock' ? 'Aceitar o bloqueio' : 'Deixar passar';
+    const early = o.respond.early;
+    const claim = v.phase === 'challengeAction' ? ACTIONS[pd.action].claim : null;
+    const passLabel = v.phase === 'block' ? 'Não bloquear'
+      : v.phase === 'challengeBlock' ? 'Aceitar o bloqueio'
+      : early ? 'Não duvido (decido o bloqueio depois)' : 'Deixar passar';
     return `<div class="panel stack urgent ${busy}" id="task">
-      <h2>${v.phase === 'block' ? (pd.target === me.id ? 'Você é o alvo!' : 'Quer bloquear?') : 'Você acredita?'}</h2>
+      <h2>${early || (v.phase === 'block' && pd.target === me.id) ? 'Você é o alvo!' : v.phase === 'block' ? 'Quer bloquear?' : 'Você acredita?'}</h2>
+      ${early ? `<p class="muted small">${esc(nameOf(pd.actor))} diz ser ${art(claim)} ${charName(claim)} e quer <b>${ACTIONS[pd.action].name}</b> você. Escolha uma opção:</p>` : ''}
+      ${o.respond.canChallenge ? `<button class="danger block big" data-do="challenge">Duvido!${early ? ` <span class="small">(não é ${art(claim)} ${charName(claim)})</span>` : ''}</button>` : ''}
       ${blockCards.length ? `
-        <p class="muted small">Bloquear dizendo ser:</p>
+        <p class="muted small">${early ? 'Ou bloqueie direto dizendo ser:' : 'Bloquear dizendo ser:'}</p>
         <div class="char-actions">${blockCards.map((c) => `
           <button class="cardbtn" data-do="block" data-card="${c}">
             ${face(c, { size: 'sm', detail: false })}
             <span class="cardbtn-label">Bloquear</span>
-          </button>`).join('')}</div>` : ''}
-      ${o.respond.canChallenge ? '<button class="danger block big" data-do="challenge">Duvido!</button>' : ''}
+          </button>`).join('')}</div>
+        ${early ? '<p class="muted small">Pela regra, os outros ainda podem duvidar da ação primeiro. Se ninguém derrubar a ação, seu bloqueio entra sozinho.</p>' : ''}` : ''}
       <button class="block" data-do="pass">${passLabel}</button>
     </div>`;
   }
@@ -570,12 +661,42 @@ function promptPanel(v, me) {
     </div>`;
   }
 
-  if (o.exchange) {
-    const { options, keep } = o.exchange;
+  if (o.examineShow) {
+    const who = esc(nameOf(v.pending.actor));
+    return `<div class="panel stack urgent ${busy}" id="task">
+      <h2>🔍 O Inquisidor quer ver uma carta</h2>
+      <p class="muted small">Escolha qual carta mostrar. Só ${who} vai ver. Depois ${who} decide se você fica com ela ou troca por outra do baralho. Segure para espiar.</p>
+      <div class="hand">${o.examineShow.map((i) => `
+        <div class="pick">${myCard(me.cards[i], i)}<button class="primary block" data-do="exshow" data-index="${i}">Mostrar esta</button></div>`).join('')}</div>
+    </div>`;
+  }
+
+  if (o.examineDecide) {
+    const who = esc(nameOf(o.examineDecide.target));
     if (!ui.exchangeOpen) {
       return `<div class="panel stack urgent" id="task">
-        <h2>Embaixador: troca de cartas</h2>
-        <p class="muted small">Você comprou 2 cartas. Proteja a tela antes de abrir.</p>
+        <h2>🔍 ${who} mostrou uma carta</h2>
+        <p class="muted small">Só você pode ver. Proteja a tela antes de abrir.</p>
+        <button class="primary block" data-do="exopen">Ver carta</button>
+      </div>`;
+    }
+    return `<div class="panel stack urgent ${busy}" id="task">
+      <h2>Carta de ${who}</h2>
+      <div class="examined">${face(o.examineDecide.card, { size: 'sm' })}</div>
+      <p class="muted small">Se mandar trocar, ${who} devolve esta carta ao baralho, embaralha e compra outra (que você não vê).</p>
+      <button class="primary block" data-do="exdecide" data-swap="1">Mandar trocar</button>
+      <button class="block" data-do="exdecide" data-swap="0">Deixar ficar com ela</button>
+    </div>`;
+  }
+
+  if (o.exchange) {
+    const { options, keep } = o.exchange;
+    const drawn = options.length - keep;
+    const who = o.exchange.action === 'trocarInq' ? 'Inquisidor' : 'Embaixador';
+    if (!ui.exchangeOpen) {
+      return `<div class="panel stack urgent" id="task">
+        <h2>${who}: troca de carta${drawn > 1 ? 's' : ''}</h2>
+        <p class="muted small">Você comprou ${drawn === 1 ? '1 carta' : `${drawn} cartas`}. Proteja a tela antes de abrir.</p>
         <button class="primary block" data-do="exopen">Ver cartas</button>
       </div>`;
     }
@@ -623,18 +744,27 @@ const ACTION_INFO = {
   golpe: { what: (t) => `Você paga 7 moedas e ${t} perde uma influência.`, note: () => 'Ninguém pode bloquear nem duvidar.' },
   taxar: { what: () => 'Você diz que é o Duque e pega 3 moedas do tesouro.', note: () => 'Ninguém pode bloquear, mas podem duvidar.' },
   assassinar: { what: (t) => `Você diz que é o Assassino, paga 3 moedas e ${t} perde uma influência.`, note: (t) => `${cap(t)} pode bloquear dizendo ser a Condessa (aí as 3 moedas não voltam).` },
-  extorquir: { what: (t) => `Você diz que é o Capitão e pega até 2 moedas ${t === 'o alvo' ? 'do alvo' : `de ${t}`}.`, note: (t) => `${cap(t)} pode bloquear dizendo ser o Capitão ou o Embaixador.` },
+  extorquir: { what: (t) => `Você diz que é o Capitão e pega até 2 moedas ${t === 'o alvo' ? 'do alvo' : `de ${t}`}.`, note: (t) => `${cap(t)} pode bloquear dizendo ser ${blockersOf('extorquir').map((c) => `${art(c)} ${charName(c)}`).join(' ou ')}.` },
   trocar: { what: () => 'Você diz que é o Embaixador, compra 2 cartas do baralho, escolhe com quais fica e devolve 2.', note: () => 'Ninguém pode bloquear, mas podem duvidar.' },
+  trocarInq: { what: () => 'Você diz que é o Inquisidor, compra 1 carta do baralho e pode trocá-la por uma das suas.', note: () => 'Ninguém pode bloquear, mas podem duvidar.' },
+  examinar: { what: (t) => `Você diz que é o Inquisidor: ${t} te mostra uma carta (só você vê) e você decide se ${t} fica com ela ou troca por outra do baralho.`, note: () => 'Ninguém pode bloquear, mas podem duvidar.' },
 };
 const cap = (s) => s.charAt(0).toUpperCase() + s.slice(1);
 
 function openModal(m) {
-  ui.modal = { ...m, step: ui.view.step };
+  ui.modal = { ...m, step: ui.view?.step };
   renderModal();
 }
 
-function closeModal() {
+// Pergunta genérica de confirmação (não fecha quando a mesa muda).
+function ask({ title, body, confirm = 'Confirmar', cancel = 'Cancelar', danger = false, onYes }) {
+  ui.modal = { kind: 'confirm', persistent: true, title, body, confirm, cancel, danger, onYes };
+  renderModal();
+}
+
+function closeModal(force = false) {
   if (!ui.modal) return;
+  if (ui.modal.persistent && !force) return;
   ui.modal = null;
   $modal.hidden = true;
   $modal.innerHTML = '';
@@ -653,6 +783,15 @@ function renderModal() {
   let confirm = 'Confirmar';
   let ready = true;
   let danger = false;
+  let cancel = 'Cancelar';
+
+  if (m.kind === 'confirm') {
+    title = m.title;
+    body = m.body;
+    confirm = m.confirm;
+    cancel = m.cancel;
+    danger = m.danger;
+  }
 
   if (m.kind === 'action') {
     const a = v.options.actions.find((x) => x.id === m.id);
@@ -664,8 +803,9 @@ function renderModal() {
       title = claimText(def.claim);
       subtitle = `${def.name}${def.cost ? ` · paga ${def.cost}` : ''}`;
     } else {
-      cardHtml = `<div class="modal-tile"><span class="tile-gain">${GENERAL[m.id].gain}</span></div>`;
+      cardHtml = face(m.id, { size: 'sm', detail: false });
       title = def.name;
+      subtitle = `Ação livre${def.cost ? ` · paga ${def.cost}` : ''}`;
     }
     body = `<p>${esc(info.what(tName))}</p><p class="muted">${esc(info.note(tName))}</p>`;
     if (def.claim) {
@@ -692,6 +832,7 @@ function renderModal() {
     title = claimText(m.card);
     subtitle = `Bloquear ${def.name}`;
     body = `<p>Você bloqueia ${def.name} de <b>${esc(nameOf(pd.actor))}</b>.</p>
+      ${v.phase === 'challengeAction' ? `<p class="muted">Você não duvida ${art(ACTIONS[pd.action].claim) === 'a' ? 'da' : 'do'} ${charName(ACTIONS[pd.action].claim)}. Se ninguém duvidar, o bloqueio é anunciado e aí podem duvidar de você.</p>` : ''}
       <p class="warn">⚠️ Se alguém duvidar e você não tiver ${art(m.card)} ${charName(m.card)}, você perde uma influência${pd.action === 'assassinar' ? ' pelo blefe <b>e ainda sofre o assassinato: perde as duas!</b>' : ' e a ação acontece mesmo assim.'}</p>
       <p class="good">✅ Se tiver, quem duvidou é que perde.</p>`;
     confirm = `${claimText(m.card)}!`;
@@ -723,7 +864,7 @@ function renderModal() {
   $modal.innerHTML = `
     <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="modal-title">
       <div class="modal-main">
-        <div class="modal-card">${cardHtml}</div>
+        ${cardHtml ? `<div class="modal-card">${cardHtml}</div>` : ''}
         <div class="grow">
           <h2 id="modal-title">${esc(title)}</h2>
           ${subtitle ? `<p class="muted small">${esc(subtitle)}</p>` : ''}
@@ -732,7 +873,7 @@ function renderModal() {
       <div class="modal-body">${body}</div>
       ${extra}
       <div class="modal-actions">
-        <button data-do="modalCancel">Cancelar</button>
+        <button data-do="modalCancel">${esc(cancel)}</button>
         <button class="${danger ? 'danger' : 'primary'}" data-do="modalConfirm" ${ready ? '' : 'disabled'}>${esc(confirm)}</button>
       </div>
     </div>`;
@@ -742,6 +883,7 @@ function renderModal() {
 function confirmModal() {
   const m = ui.modal;
   if (!m) return;
+  if (m.kind === 'confirm') { closeModal(true); m.onYes?.(); return; }
   let intent;
   if (m.kind === 'action') intent = { type: 'action', action: m.id, target: m.target || undefined };
   if (m.kind === 'block') intent = { type: 'block', card: m.card };
@@ -810,6 +952,13 @@ function spotlightFor(e, v) {
       title: `${nm(d.blocker)} bloqueou!`,
       sub: `${ACTIONS[d.action].name} de ${nm(d.actor)} não passou. ${nm(d.blocker)} disse ser ${cardOf(d.card)}.`,
       joke: pickFor(e, JOKES.blocked),
+    };
+  }
+  if (e.kind === 'left') {
+    return {
+      cause: 'left', tone: 'bad', stamp: d.kicked ? 'EXPULSO' : 'SAIU', short: true,
+      title: d.kicked ? `${nm(d.who)} foi expulso(a) pelo anfitrião` : `${nm(d.who)} saiu da partida`,
+      sub: 'As cartas foram reveladas e a mesa segue sem essa pessoa.', joke: '',
     };
   }
   if (e.kind === 'win') {
@@ -953,7 +1102,7 @@ function toggleNotice() {
 function refChar(t) {
   const c = CHARS[t];
   const actionId = Object.keys(ACTIONS).find((k) => ACTIONS[k].claim === t);
-  const counters = actionId ? ACTIONS[actionId].blockedBy.map(charName) : [];
+  const counters = actionId ? blockersOf(actionId).map(charName) : [];
   return `<div class="ref-char">
     ${face(t, { size: 'sm', detail: false })}
     <div>
@@ -983,11 +1132,14 @@ function openRules() {
       <section>
         <h3>Personagens</h3>
         <p class="muted">Há 3 cópias de cada (4 com 7–8 jogadores, 5 com 9–10; no modo Festa, 6 com 11–12 e 7 com 13–15). Você pode usar a ação de qualquer personagem, mesmo sem ter a carta. É o blefe!</p>
-        <div class="ref-chars">${CARD_TYPES.map(refChar).join('')}</div>
+        <div class="ref-chars">${activeTypes().map(refChar).join('')}</div>
+        ${activeTypes().includes('inquisidor') ? '' : `
+        <p class="muted small" style="margin-top:10px">🔍 <b>Modo Inquisidor</b> (escolha na sala): o Inquisidor entra no lugar do Embaixador.</p>
+        <div class="ref-chars">${refChar('inquisidor')}</div>`}
       </section>
 
       <section>
-        <h3>Ações gerais</h3>
+        <h3>Ações livres</h3>
         <p class="muted">Qualquer um usa, não precisa de personagem e ninguém pode duvidar.</p>
         <div class="ref-table">${rows([
           ['Renda', '+1 moeda.', 'Não pode ser bloqueada.'],
@@ -1001,8 +1153,8 @@ function openRules() {
         <div class="ref-table">${rows([
           ['Ajuda Externa', 'Duque', 'Qualquer jogador pode bloquear.'],
           ['Assassinar', 'Condessa', 'Só o alvo.'],
-          ['Extorquir', 'Capitão ou Embaixador', 'Só o alvo.'],
-          ['Taxar, Trocar, Renda, Golpe', 'Ninguém', ''],
+          ['Extorquir', blockersOf('extorquir').map(charName).join(' ou '), 'Só o alvo.'],
+          [`Taxar, Trocar${activeTypes().includes('inquisidor') ? ', Examinar' : ''}, Renda, Golpe`, 'Ninguém', ''],
         ])}</div>
         <p class="muted small">Bloquear também é dizer que tem uma carta, então também dá para blefar e duvidar.</p>
       </section>
@@ -1011,10 +1163,11 @@ function openRules() {
         <h3>Duvidar</h3>
         <ul>
           <li>Quando alguém diz ser um personagem (para agir ou bloquear), qualquer jogador pode dizer <b>“Duvido!”</b>.</li>
-          <li><b>Tinha a carta:</b> mostra, devolve ao baralho e compra outra. Quem duvidou perde uma influência.</li>
+          <li><b>Tinha a carta:</b> mostra, devolve ao baralho, embaralha e compra outra (a carta mostrada não fica com você, para não ficar “marcada”). Quem duvidou perde uma influência.</li>
           <li><b>Era blefe:</b> quem blefou perde uma influência e a ação (ou o bloqueio) falha.</li>
           <li>Assassino desmascarado recebe as 3 moedas de volta. Assassinato bloqueado pela Condessa não devolve.</li>
           <li>Dá para perder 2 influências no mesmo turno. Ex.: duvidar do Assassino, errar e ainda ser assassinado.</li>
+          <li>Se você é o alvo do Assassino ou do Capitão, pode bloquear logo de cara (sem duvidar). Os outros ainda podem duvidar da ação antes; se ninguém derrubar, seu bloqueio entra.</li>
         </ul>
       </section>
 
@@ -1051,6 +1204,86 @@ function closeRules() {
   $sheet.hidden = true;
   $sheet.innerHTML = '';
   document.body.classList.remove('noscroll');
+}
+
+// ---------- configurações (sair, expulsar) ----------
+
+function openSettings() {
+  if (!ui.session || !ui.lobby) return;
+  ui.sheet = 'settings';
+  const l = ui.lobby;
+  const isHost = ui.session.role === 'host';
+  const playing = ui.view && ui.view.phase !== 'gameOver';
+  const vp = (id) => ui.view?.players.find((p) => p.id === id);
+  const keep = $sheet.querySelector('.sheet-inner')?.scrollTop ?? 0;
+  $sheet.innerHTML = `
+    <div class="sheet-inner" role="dialog" aria-modal="true" aria-labelledby="set-title">
+      <header class="sheet-head">
+        <h2 id="set-title">Configurações</h2>
+        <button data-do="closeRules" aria-label="Fechar">✕</button>
+      </header>
+      <section>
+        <h3>Sala ${esc(l.code)}</h3>
+        <p class="muted small">Modo ${esc((MODES[l.settings.mode] || MODES.classico).name)} · ${esc((VARIANTS[l.settings.variant] || VARIANTS.classico).name)}${l.settings.responseSeconds ? ` · ${l.settings.responseSeconds}s para responder` : ''}</p>
+        <button class="block" data-do="copyLink">📋 Copiar link da sala</button>
+      </section>
+      <section>
+        <h3>Jogadores</h3>
+        <ul class="list settings-list">
+          ${l.players.map((p) => {
+            const g = vp(p.id);
+            const status = p.left ? 'saiu' : g && !g.alive ? 'eliminado' : p.connected ? 'conectado' : 'desconectado';
+            return `<li>
+              ${avatar(p.id, p.name)}
+              <span class="grow">${esc(p.name)}${p.id === l.hostId ? ' <span class="muted small">(anfitrião)</span>' : ''}${p.id === ui.session.playerId ? ' <span class="muted small">(você)</span>' : ''}
+                <br><span class="muted small"><span class="dot ${p.connected && !p.left ? '' : 'off'}"></span> ${status}</span></span>
+              ${isHost && p.id !== HOST_ID && !p.left ? `<button class="ghost small" data-do="kick" data-id="${p.id}">Expulsar</button>` : ''}
+            </li>`;
+          }).join('')}
+        </ul>
+        ${isHost ? '<p class="muted small" style="margin-top:8px">Expulsar no meio da partida revela as cartas da pessoa e o jogo continua normalmente para os outros. Quem só caiu da internet volta sozinho; se demorar mais de 30s, a jogada dela é feita automaticamente.</p>' : ''}
+      </section>
+      <section class="settings-danger">
+        <button class="danger block" data-do="leave">${isHost ? 'Encerrar sala' : playing ? 'Sair da partida' : 'Sair da sala'}</button>
+      </section>
+    </div>`;
+  $sheet.hidden = false;
+  document.body.classList.add('noscroll');
+  $sheet.querySelector('.sheet-inner').scrollTop = keep;
+}
+
+function askKick(id) {
+  if (ui.session?.role !== 'host') return;
+  const playing = ui.view && ui.view.phase !== 'gameOver';
+  ask({
+    title: `Expulsar ${nameOf(id)}?`,
+    body: playing
+      ? '<p>As cartas dessa pessoa são reveladas e ela sai da partida. O jogo continua para todos os outros a partir de onde está.</p>'
+      : '<p>Essa pessoa sai da sala.</p>',
+    confirm: 'Expulsar',
+    danger: true,
+    onYes: () => ui.session?.removePlayer(id, true),
+  });
+}
+
+// Quando provo que tinha a carta, ela volta ao baralho e recebo outra: aviso qual veio.
+function cardSwapNotice(view) {
+  const old = ui.view;
+  if (!view || !old || view.log.length === 0) return;
+  const lastSeen = old.log.length ? old.log[old.log.length - 1].n : 0;
+  const examined = view.log.find((e) => e.n > lastSeen && e.kind === 'examineSwap' && e.data?.target === view.you);
+  if (examined) {
+    const before = old.players.find((p) => p.id === view.you)?.cards[examined.data.index]?.type;
+    const got = view.players.find((p) => p.id === view.you)?.cards[examined.data.index]?.type;
+    if (before && got) toast(`O Inquisidor mandou trocar: ${art(before)} ${charName(before)} voltou ao baralho e você comprou ${before === got ? `outr${art(got)} ${charName(got)} (veio igual!)` : `${art(got)} ${charName(got)}`}.`, true);
+  }
+  const proved = view.log.find((e) => e.n > lastSeen && e.kind === 'challengeLost' && e.data?.claimant === view.you);
+  if (!proved) return;
+  const before = old.players.find((p) => p.id === view.you)?.cards ?? [];
+  const after = view.players.find((p) => p.id === view.you)?.cards ?? [];
+  const i = after.findIndex((c, k) => !c.revealed && before[k] && before[k].type === proved.data.card && c.type !== before[k].type);
+  const got = i >= 0 ? after[i].type : proved.data.card;
+  toast(`Você provou ${art(proved.data.card)} ${charName(proved.data.card)}: ela voltou ao baralho e você comprou ${art(got)} ${charName(got)}.`, true);
 }
 
 // ---------- histórico ----------
@@ -1106,7 +1339,7 @@ document.addEventListener('visibilitychange', () => setPeek(null));
 document.addEventListener('contextmenu', (e) => { if (e.target.closest('[data-peek]')) e.preventDefault(); });
 document.addEventListener('keydown', (e) => {
   if ((e.key === ' ' || e.key === 'Enter') && e.target.matches?.('[data-peek]')) { e.preventDefault(); setPeek(Number(e.target.dataset.peek)); }
-  if (e.key === 'Escape') { if (!$modal.hidden) closeModal(); else if (!$sheet.hidden) closeRules(); }
+  if (e.key === 'Escape') { if (!$modal.hidden) closeModal(true); else if (!$sheet.hidden) closeRules(); }
 });
 document.addEventListener('keyup', (e) => { if (e.target.matches?.('[data-peek]')) setPeek(null); });
 
@@ -1114,7 +1347,7 @@ document.addEventListener('keyup', (e) => { if (e.target.matches?.('[data-peek]'
 
 document.addEventListener('click', async (e) => {
   if (e.target === $sheet) return closeRules();
-  if (e.target === $modal) return closeModal();
+  if (e.target === $modal) return closeModal(true);
   const btn = e.target.closest('[data-do]');
   if (!btn || btn.disabled) return;
   const { do: what, id, card, index } = btn.dataset;
@@ -1134,8 +1367,16 @@ document.addEventListener('click', async (e) => {
       if (name) joinGame(document.getElementById('code').value, name);
       return;
     }
-    case 'leave': return leave();
-    case 'kick': return ui.session.removePlayer(id);
+    case 'leave': return askLeave();
+    case 'leaveNow': return leaveNow();
+    case 'settings': return openSettings();
+    case 'kick': return askKick(id);
+    case 'rejoin': {
+      const c = loadSavedClient();
+      if (c) { store.set('esdp3.name', c.name); joinGame(c.code, c.name); }
+      return;
+    }
+    case 'forgetClient': clearSavedClient(); return render();
     case 'start': {
       const err = ui.session.startGame();
       if (err) toast(err);
@@ -1167,7 +1408,7 @@ document.addEventListener('click', async (e) => {
       return openModal({ kind: 'action', id, target: a.targets.length === 1 ? a.targets[0] : null });
     }
     case 'modalTarget': ui.modal.target = id; return renderModal();
-    case 'modalCancel': return closeModal();
+    case 'modalCancel': return closeModal(true);
     case 'modalConfirm': return confirmModal();
     case 'noticeClose': return showNextNotice();
     case 'noticeToggle': return toggleNotice();
@@ -1187,11 +1428,14 @@ document.addEventListener('click', async (e) => {
       return render();
     }
     case 'exconfirm': return send({ type: 'exchange', keep: ui.exchangeSel });
+    case 'exshow': return send({ type: 'examineShow', cardIndex: Number(index) });
+    case 'exdecide': return send({ type: 'examineDecide', swap: btn.dataset.swap === '1' });
   }
 });
 
 $app.addEventListener('change', (e) => {
   if (e.target.dataset.change === 'mode') ui.session.setSettings({ mode: e.target.value });
+  if (e.target.dataset.change === 'variant') ui.session.setSettings({ variant: e.target.value });
   if (e.target.dataset.change === 'timer') ui.session.setSettings({ responseSeconds: Number(e.target.value) });
 });
 
@@ -1204,10 +1448,13 @@ $app.addEventListener('keydown', (e) => {
 if (!window.Peer) {
   $app.innerHTML = '<div class="panel"><p>Não foi possível carregar a biblioteca de conexão (PeerJS). Verifique a internet e recarregue.</p></div>';
 } else {
-  // Convidado que recarregou a aba volta automaticamente para a sala.
-  const again = sstore.get('esdp3.client');
+  // Convidado que recarregou ou fechou a aba volta automaticamente para a sala.
+  // Recarregou esta mesma aba: entra direto. Aba nova: mostra o botão "Voltar para a partida".
+  const again = loadSavedClient();
+  let sameTab = null;
+  try { sameTab = sessionStorage.getItem('esdp3.tab'); } catch { /* ignora */ }
   const urlCode = new URLSearchParams(location.search).get('sala');
-  if (again && (!urlCode || urlCode.toUpperCase() === again.code)) joinGame(again.code, again.name);
+  if (again && sameTab === again.code && (!urlCode || urlCode.toUpperCase() === again.code)) joinGame(again.code, again.name);
   else render();
 }
 })();

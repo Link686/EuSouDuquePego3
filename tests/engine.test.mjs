@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import engine from '../js/engine.js';
-const { createGame, applyIntent, getView, getPlayer, CARD_TYPES, copiesFor } = engine;
+const { createGame, applyIntent, getView, getPlayer, CARD_TYPES, copiesFor, forfeit, defaultIntent } = engine;
 
 // RNG determinístico para os testes.
 function seeded(seed = 1) {
@@ -343,4 +343,247 @@ test('7 a 15 jogadores usam mais cópias de cada carta', () => {
     }
   }
   assert.throws(() => createGame(Array.from({ length: 16 }, (_, i) => ({ id: 'p' + i, name: 'J' + i }))));
+});
+
+// ---------- bloqueio antecipado (alvo bloqueia já na hora de duvidar) ----------
+
+test('alvo do assassino bloqueia com Condessa direto: bloqueio entra depois que todos passam', () => {
+  const s = setup([['assassino', 'duque'], ['condessa', 'capitao'], ['duque', 'capitao']], { coins: [3, 2, 2] });
+  act(s, 'p0', { type: 'action', action: 'assassinar', target: 'p1' });
+  assert.equal(s.phase, 'challengeAction');
+  const v = getView(s, 'p1');
+  assert.deepEqual(v.options.respond.blockCards, ['condessa']);
+  assert.equal(v.options.respond.early, true);
+  assert.deepEqual(getView(s, 'p2').options.respond.blockCards, []);
+  act(s, 'p1', { type: 'block', card: 'condessa' });
+  // Segredo: só o próprio alvo sabe que já bloqueou.
+  assert.equal(getView(s, 'p1').pending.myPreBlock, 'condessa');
+  assert.equal(getView(s, 'p2').pending.myPreBlock, null);
+  assert.equal(s.phase, 'challengeAction');
+  act(s, 'p2', { type: 'pass' });
+  assert.equal(s.phase, 'challengeBlock');
+  assert.equal(s.pending.blocker, 'p1');
+  act(s, 'p0', { type: 'pass' });
+  act(s, 'p2', { type: 'pass' });
+  assert.equal(hidden(s, 'p1'), 2);
+  assert.equal(s.turn, 1);
+});
+
+test('bloqueio antecipado não vale se outro jogador desmascara o assassino', () => {
+  const s = setup([['duque', 'duque'], ['condessa', 'capitao'], ['embaixador', 'capitao']], { coins: [3, 2, 2] });
+  act(s, 'p0', { type: 'action', action: 'assassinar', target: 'p1' });
+  act(s, 'p1', { type: 'block', card: 'condessa' });
+  act(s, 'p2', { type: 'challenge' });
+  assert.equal(hidden(s, 'p0'), 1);
+  assert.equal(getPlayer(s, 'p0').coins, 3);
+  assert.equal(hidden(s, 'p1'), 2);
+  assert.equal(s.turn, 1);
+});
+
+test('bloqueio antecipado entra depois de contestação errada de outro jogador', () => {
+  const s = setup([['assassino', 'duque'], ['condessa', 'capitao'], ['embaixador', 'capitao']], { coins: [3, 2, 2] });
+  act(s, 'p0', { type: 'action', action: 'assassinar', target: 'p1' });
+  act(s, 'p1', { type: 'block', card: 'condessa' });
+  act(s, 'p2', { type: 'challenge' });
+  act(s, 'p2', { type: 'reveal', cardIndex: 0 });
+  assert.equal(s.phase, 'challengeBlock');
+  assert.equal(s.pending.blocker, 'p1');
+});
+
+test('só o alvo pode bloquear antecipado', () => {
+  const s = setup([['capitao', 'duque'], ['condessa', 'capitao'], ['embaixador', 'capitao']]);
+  act(s, 'p0', { type: 'action', action: 'extorquir', target: 'p1' });
+  bad(s, 'p2', { type: 'block', card: 'capitao' });
+  bad(s, 'p1', { type: 'block', card: 'condessa' });
+  act(s, 'p1', { type: 'block', card: 'embaixador' });
+});
+
+// ---------- saída de jogadores ----------
+
+test('jogador que sai na vez dele passa a vez e perde as cartas', () => {
+  const s = setup([['duque', 'condessa'], ['capitao', 'assassino'], ['embaixador', 'duque']]);
+  forfeit(s, 'p0');
+  assert.equal(hidden(s, 'p0'), 0);
+  assert.equal(s.turn, 1);
+  assert.equal(s.phase, 'action');
+  bad(s, 'p0', { type: 'pass' });
+});
+
+test('quem sai enquanto todos respondem não trava a janela', () => {
+  const s = setup([['duque', 'condessa'], ['capitao', 'assassino'], ['embaixador', 'duque']]);
+  act(s, 'p0', { type: 'action', action: 'taxar' });
+  act(s, 'p1', { type: 'pass' });
+  forfeit(s, 'p2');
+  assert.equal(getPlayer(s, 'p0').coins, 5);
+  assert.equal(s.turn, 1);
+});
+
+test('ator que sai cancela a ação', () => {
+  const s = setup([['duque', 'condessa'], ['capitao', 'assassino'], ['embaixador', 'duque']]);
+  act(s, 'p0', { type: 'action', action: 'ajuda' });
+  forfeit(s, 'p0');
+  assert.equal(getPlayer(s, 'p0').coins, 2);
+  assert.equal(s.turn, 1);
+  assert.equal(s.phase, 'action');
+});
+
+test('alvo que sai durante o bloqueio: ação termina sem travar', () => {
+  const s = setup([['assassino', 'condessa'], ['capitao', 'assassino'], ['embaixador', 'duque']], { coins: [3, 2, 2] });
+  act(s, 'p0', { type: 'action', action: 'assassinar', target: 'p1' });
+  act(s, 'p1', { type: 'pass' });
+  act(s, 'p2', { type: 'pass' });
+  assert.equal(s.phase, 'block');
+  forfeit(s, 'p1', { kicked: true });
+  assert.equal(s.turn, 2);
+  assert.equal(s.phase, 'action');
+  assert.ok(s.log.some((e) => e.kind === 'left' && e.data.kicked));
+});
+
+test('quem sai enquanto escolhe carta para perder libera a mesa', () => {
+  const s = setup([['capitao', 'condessa'], ['duque', 'assassino'], ['embaixador', 'duque']]);
+  act(s, 'p0', { type: 'action', action: 'taxar' });
+  act(s, 'p1', { type: 'challenge' });
+  assert.equal(s.pending.loser, 'p0');
+  forfeit(s, 'p0');
+  assert.equal(s.turn, 1);
+  assert.equal(s.phase, 'action');
+});
+
+test('embaixador que sai no meio da troca devolve as cartas compradas', () => {
+  const s = setup([['embaixador', 'condessa'], ['duque', 'assassino'], ['capitao', 'duque']]);
+  const before = totalCards(s);
+  act(s, 'p0', { type: 'action', action: 'trocar' });
+  act(s, 'p1', { type: 'pass' });
+  act(s, 'p2', { type: 'pass' });
+  assert.equal(s.phase, 'exchange');
+  forfeit(s, 'p0');
+  assert.equal(totalCards(s), before);
+  assert.equal(s.turn, 1);
+});
+
+test('saída com 2 jogadores dá a vitória ao outro', () => {
+  const s = setup([['duque', 'condessa'], ['capitao', 'assassino']]);
+  forfeit(s, 'p1');
+  assert.equal(s.phase, 'gameOver');
+  assert.equal(s.winner, 'p0');
+});
+
+test('jogada automática para quem está desconectado', () => {
+  const s = setup([['duque', 'condessa'], ['capitao', 'assassino'], ['embaixador', 'duque']], { coins: [10, 2, 2] });
+  const i = defaultIntent(s, 'p0');
+  assert.equal(i.action, 'golpe');
+  act(s, 'p0', i);
+  assert.equal(defaultIntent(s, 'p1'), null);
+  const loser = s.pending?.loser;
+  if (loser) act(s, loser, defaultIntent(s, loser));
+  assert.equal(s.phase, 'action');
+  assert.deepEqual(defaultIntent(s, 'p1'), { type: 'action', action: 'renda', step: s.step });
+});
+
+// ---------- modo Inquisidor ----------
+
+function setupInq(hands, opts) {
+  const s = setup(hands, opts);
+  s.variant = 'inquisidor';
+  s.cardTypes = engine.cardTypesFor('inquisidor');
+  const deck = [];
+  for (const t of s.cardTypes) for (let i = 0; i < 3; i++) deck.push(t);
+  for (const p of s.players) for (const c of p.cards) deck.splice(deck.indexOf(c.type), 1);
+  s.deck = deck;
+  return s;
+}
+
+test('modo Inquisidor: baralho sem Embaixador e ações certas', () => {
+  const s = createGame([{ id: 'a', name: 'A' }, { id: 'b', name: 'B' }, { id: 'c', name: 'C' }], { rng: seeded(2), variant: 'inquisidor' });
+  const all = [...s.deck, ...s.players.flatMap((p) => p.cards.map((c) => c.type))];
+  assert.equal(all.filter((t) => t === 'inquisidor').length, 3);
+  assert.equal(all.filter((t) => t === 'embaixador').length, 0);
+  const ids = getView(s, s.players[s.turn].id).options.actions.map((a) => a.id);
+  assert.ok(ids.includes('trocarInq') && ids.includes('examinar') && !ids.includes('trocar'));
+  // No clássico, o Inquisidor não aparece.
+  const c = createGame([{ id: 'a', name: 'A' }, { id: 'b', name: 'B' }], { rng: seeded(2) });
+  const cids = getView(c, c.players[c.turn].id).options.actions.map((a) => a.id);
+  assert.ok(cids.includes('trocar') && !cids.includes('examinar'));
+});
+
+test('Inquisidor troca: compra só 1 carta e fica com 2', () => {
+  const s = setupInq([['inquisidor', 'condessa'], ['duque', 'assassino'], ['capitao', 'duque']]);
+  const before = totalCards(s);
+  act(s, 'p0', { type: 'action', action: 'trocarInq' });
+  act(s, 'p1', { type: 'pass' });
+  act(s, 'p2', { type: 'pass' });
+  assert.equal(s.phase, 'exchange');
+  assert.equal(s.pending.exchange.options.length, 3);
+  assert.equal(s.pending.exchange.keep, 2);
+  act(s, 'p0', { type: 'exchange', keep: [1, 2] });
+  assert.equal(totalCards(s), before);
+  assert.equal(s.turn, 1);
+});
+
+test('Inquisidor examina: alvo escolhe a carta e é obrigado a trocar', () => {
+  const s = setupInq([['inquisidor', 'condessa'], ['duque', 'assassino'], ['capitao', 'duque']]);
+  const before = totalCards(s);
+  act(s, 'p0', { type: 'action', action: 'examinar', target: 'p1' });
+  act(s, 'p1', { type: 'pass' });
+  act(s, 'p2', { type: 'pass' });
+  assert.equal(s.phase, 'examineChoose');
+  assert.deepEqual(getView(s, 'p1').options.examineShow, [0, 1]);
+  bad(s, 'p2', { type: 'examineShow', cardIndex: 0 });
+  act(s, 'p1', { type: 'examineShow', cardIndex: 1 });
+  assert.equal(s.phase, 'examineDecide');
+  // Só o Inquisidor vê a carta mostrada.
+  assert.equal(getView(s, 'p0').options.examineDecide.card, 'assassino');
+  assert.equal(getView(s, 'p2').options.examineDecide, null);
+  assert.deepEqual(getView(s, 'p2').players[1].cards.map((c) => c.type), [null, null]);
+  assert.equal(JSON.stringify(getView(s, 'p2').pending).includes('index'), false);
+  act(s, 'p0', { type: 'examineDecide', swap: true });
+  assert.equal(totalCards(s), before);
+  assert.equal(hidden(s, 'p1'), 2);
+  assert.ok(s.log.some((e) => e.kind === 'examineSwap'));
+  assert.equal(s.turn, 1);
+});
+
+test('Inquisidor examina alvo com 1 carta: mostra automático e pode deixar ficar', () => {
+  const s = setupInq([['inquisidor', 'condessa'], ['duque', 'assassino'], ['capitao', 'duque']]);
+  getPlayer(s, 'p1').cards[0].revealed = true;
+  act(s, 'p0', { type: 'action', action: 'examinar', target: 'p1' });
+  act(s, 'p1', { type: 'pass' });
+  act(s, 'p2', { type: 'pass' });
+  assert.equal(s.phase, 'examineDecide');
+  act(s, 'p0', { type: 'examineDecide', swap: false });
+  assert.equal(getPlayer(s, 'p1').cards[1].type, 'assassino');
+  assert.equal(s.turn, 1);
+});
+
+test('Inquisidor bloqueia Extorsão no modo Inquisidor; Embaixador não', () => {
+  const s = setupInq([['capitao', 'condessa'], ['duque', 'assassino'], ['inquisidor', 'duque']]);
+  act(s, 'p0', { type: 'action', action: 'extorquir', target: 'p1' });
+  act(s, 'p1', { type: 'pass' });
+  act(s, 'p2', { type: 'pass' });
+  assert.deepEqual(getView(s, 'p1').options.respond.blockCards, ['capitao', 'inquisidor']);
+  bad(s, 'p1', { type: 'block', card: 'embaixador' });
+  act(s, 'p1', { type: 'block', card: 'inquisidor' });
+  assert.equal(s.phase, 'challengeBlock');
+});
+
+test('Examinar: contestado com blefe falha; saída do alvo não trava', () => {
+  const s = setupInq([['duque', 'condessa'], ['duque', 'assassino'], ['capitao', 'duque']]);
+  act(s, 'p0', { type: 'action', action: 'examinar', target: 'p1' });
+  act(s, 'p2', { type: 'challenge' });
+  act(s, 'p0', { type: 'reveal', cardIndex: 0 });
+  assert.equal(s.turn, 1);
+  const t = setupInq([['inquisidor', 'condessa'], ['duque', 'assassino'], ['capitao', 'duque']]);
+  act(t, 'p0', { type: 'action', action: 'examinar', target: 'p1' });
+  act(t, 'p1', { type: 'pass' });
+  act(t, 'p2', { type: 'pass' });
+  forfeit(t, 'p1');
+  assert.equal(t.phase, 'action');
+  assert.equal(t.turn, 2);
+  const u = setupInq([['inquisidor', 'condessa'], ['duque', 'assassino'], ['capitao', 'duque']]);
+  act(u, 'p0', { type: 'action', action: 'examinar', target: 'p1' });
+  act(u, 'p1', { type: 'pass' });
+  act(u, 'p2', { type: 'pass' });
+  act(u, 'p1', defaultIntent(u, 'p1'));
+  act(u, 'p0', defaultIntent(u, 'p0'));
+  assert.equal(u.turn, 1);
 });

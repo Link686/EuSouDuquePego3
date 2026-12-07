@@ -12,7 +12,18 @@ const CARD_NAMES = {
   capitao: 'Capitão',
   embaixador: 'Embaixador',
   condessa: 'Condessa',
+  inquisidor: 'Inquisidor',
 };
+
+// Variantes do baralho. No modo Inquisidor, ele entra no lugar do Embaixador.
+const VARIANTS = {
+  classico: { name: 'Clássico', types: ['duque', 'assassino', 'capitao', 'embaixador', 'condessa'] },
+  inquisidor: { name: 'Inquisidor', types: ['duque', 'assassino', 'capitao', 'inquisidor', 'condessa'] },
+};
+const cardTypesFor = (variant) => (VARIANTS[variant] || VARIANTS.classico).types;
+const typesOf = (s) => s.cardTypes || CARD_TYPES;
+// Só valem bloqueios de personagens que existem no baralho desta partida.
+const blockedByIn = (s, action) => ACTIONS[action].blockedBy.filter((t) => typesOf(s).includes(t));
 
 // Jogo base: 3 cópias de cada (até 6 jogadores). Para 7 a 10 jogadores,
 // segue a regra da expansão: 4 cópias (7-8) ou 5 cópias (9-10).
@@ -41,11 +52,15 @@ const ACTIONS = {
   golpe:      { name: 'Golpe de Estado', cost: 7, claim: null,         needsTarget: true,  blockedBy: [],                        anyoneCanBlock: false },
   taxar:      { name: 'Taxar',           cost: 0, claim: 'duque',      needsTarget: false, blockedBy: [],                        anyoneCanBlock: false },
   assassinar: { name: 'Assassinar',      cost: 3, claim: 'assassino',  needsTarget: true,  blockedBy: ['condessa'],              anyoneCanBlock: false },
-  extorquir:  { name: 'Extorquir',       cost: 0, claim: 'capitao',    needsTarget: true,  blockedBy: ['capitao', 'embaixador'], anyoneCanBlock: false },
+  extorquir:  { name: 'Extorquir',       cost: 0, claim: 'capitao',    needsTarget: true,  blockedBy: ['capitao', 'embaixador', 'inquisidor'], anyoneCanBlock: false },
   trocar:     { name: 'Trocar',          cost: 0, claim: 'embaixador', needsTarget: false, blockedBy: [],                        anyoneCanBlock: false },
+  // Inquisidor (modo Inquisidor)
+  trocarInq:  { name: 'Trocar',          cost: 0, claim: 'inquisidor', needsTarget: false, blockedBy: [],                        anyoneCanBlock: false },
+  examinar:   { name: 'Examinar',        cost: 0, claim: 'inquisidor', needsTarget: true,  blockedBy: [],                        anyoneCanBlock: false },
 };
 
 const RESPONSE_PHASES = ['challengeAction', 'block', 'challengeBlock'];
+const EXAMINE_PHASES = ['examineChoose', 'examineDecide'];
 
 class RuleError extends Error {}
 const fail = (msg) => { throw new RuleError(msg); };
@@ -109,7 +124,9 @@ function createGame(players, options = {}) {
   }
   const deck = [];
   const copies = copiesFor(players.length);
-  for (const t of CARD_TYPES) for (let i = 0; i < copies; i++) deck.push(t);
+  const variant = VARIANTS[options.variant] ? options.variant : 'classico';
+  const cardTypes = cardTypesFor(variant);
+  for (const t of cardTypes) for (let i = 0; i < copies; i++) deck.push(t);
   shuffle(deck);
 
   const s = {
@@ -130,11 +147,13 @@ function createGame(players, options = {}) {
     seq: 0,
     step: 1,
     copies,
+    variant,
+    cardTypes,
   };
   // Regra oficial para 2 jogadores: quem começa recebe só 1 moeda.
   if (s.players.length === 2) s.players[s.turn].coins = 1;
 
-  log(s, `A partida começou com ${s.players.length} jogadores. ${currentPlayer(s).name} começa.`);
+  log(s, `A partida começou com ${s.players.length} jogadores${variant === 'inquisidor' ? ' no modo Inquisidor' : ''}. ${currentPlayer(s).name} começa.`);
   if (s.players.length === 2) log(s, `Regra de 2 jogadores: ${currentPlayer(s).name} começa com apenas 1 moeda.`);
   return s;
 }
@@ -149,6 +168,7 @@ function applyIntent(s, playerId, intent, options = {}) {
     if (intent.step !== undefined && intent.step !== s.step) fail('Alguém foi mais rápido! A mesa mudou antes da sua jogada chegar.');
     const p = getPlayer(s, playerId);
     if (!p) fail('Jogador desconhecido.');
+    if (p.left) fail('Você saiu desta partida.');
     const handler = HANDLERS[intent.type];
     if (!handler) fail('Jogada desconhecida.');
     handler(s, p, intent);
@@ -170,7 +190,36 @@ function newPending(action, actor, target) {
     responders: [], passed: [],
     loser: null, lossReason: null, lossInfo: null, then: null,
     exchange: null,
+    // Bloqueio declarado pelo alvo enquanto ainda era possível duvidar da ação.
+    // Fica guardado (em segredo) e só vale se a ação seguir adiante.
+    preBlock: null,
   };
+}
+
+// Todos responderam: segue para a próxima etapa da janela atual.
+function finishWindow(s) {
+  if (s.phase === 'challengeAction') return afterActionClaim(s);
+  if (s.phase === 'block') return resolveAction(s);
+  if (s.phase === 'challengeBlock') return CONTINUATIONS.blockStands(s);
+}
+
+function applyBlock(s, p, claim) {
+  const pd = s.pending;
+  const def = ACTIONS[pd.action];
+  pd.blocker = p.id;
+  pd.blockClaim = claim;
+  pd.preBlock = null;
+  log(s, `${p.name} diz ter ${card(claim)} e bloqueia ${def.name}.`);
+  if (!openWindow(s, 'challengeBlock', aliveIds(s, [p.id]))) CONTINUATIONS.blockStands(s);
+}
+
+// Quem saiu no meio da jogada não completa a ação.
+function actorGone(s) {
+  const actor = getPlayer(s, s.pending.actor);
+  if (isAlive(actor)) return false;
+  log(s, `A ação de ${actor.name} foi cancelada.`);
+  endTurn(s);
+  return true;
 }
 
 // Abre uma janela de resposta. Retorna false se ninguém pode responder.
@@ -186,11 +235,15 @@ function openWindow(s, phase, responders) {
 // A ação não foi contestada (ou o ator provou ter a carta). Próximo passo: bloqueio.
 function afterActionClaim(s) {
   const pd = s.pending;
+  if (actorGone(s)) return;
   const def = ACTIONS[pd.action];
-  if (def.blockedBy.length) {
+  if (blockedByIn(s, pd.action).length) {
     let blockers = [];
     if (def.anyoneCanBlock) blockers = aliveIds(s, [pd.actor]);
     else if (pd.target && isAlive(getPlayer(s, pd.target))) blockers = [pd.target];
+    const pre = pd.preBlock;
+    if (pre && blockers.includes(pre.player)) return applyBlock(s, getPlayer(s, pre.player), pre.card);
+    pd.preBlock = null;
     if (openWindow(s, 'block', blockers)) return;
   }
   resolveAction(s);
@@ -198,8 +251,13 @@ function afterActionClaim(s) {
 
 function resolveAction(s) {
   const pd = s.pending;
+  if (actorGone(s)) return;
   const actor = getPlayer(s, pd.actor);
   const target = pd.target ? getPlayer(s, pd.target) : null;
+  if ((pd.action === 'extorquir' || pd.action === 'examinar') && !isAlive(target)) {
+    log(s, `${target.name} já estava fora do jogo.`);
+    return endTurn(s);
+  }
 
   switch (pd.action) {
     case 'renda':
@@ -231,15 +289,34 @@ function resolveAction(s) {
       else log(s, `${actor.name} assassina ${target.name}.`, 'assassinated', { actor: actor.id, target: target.id });
       return loseInfluence(s, target.id, 'endTurn', pd.action === 'golpe' ? 'golpe' : 'assassinato',
         { cause: pd.action === 'golpe' ? 'coup' : 'assassinated', by: actor.id });
-    case 'trocar': {
+    case 'trocar':
+    case 'trocarInq': {
+      // Embaixador compra 2; Inquisidor compra 1. Nos dois, fica com tantas quanto tinha.
       const hidden = hiddenIndexes(actor).map((i) => actor.cards[i].type);
-      const drawn = s.deck.splice(0, 2);
+      const drawn = s.deck.splice(0, pd.action === 'trocar' ? 2 : 1);
       setPhase(s, 'exchange');
       pd.exchange = { options: [...hidden, ...drawn], keep: hidden.length };
-      log(s, `${actor.name} compra ${drawn.length} cartas do baralho para trocar.`);
+      log(s, `${actor.name} compra ${drawn.length === 1 ? '1 carta' : `${drawn.length} cartas`} do baralho para trocar.`);
+      return;
+    }
+    case 'examinar': {
+      // O alvo escolhe qual carta mostra (automático se não houver escolha real).
+      const hidden = hiddenIndexes(target);
+      if (hidden.length === 1 || hidden.every((i) => target.cards[i].type === target.cards[hidden[0]].type)) {
+        return showExamined(s, hidden[0]);
+      }
+      setPhase(s, 'examineChoose');
       return;
     }
   }
+}
+
+// O alvo mostrou a carta (só para quem examina). Agora o Inquisidor decide.
+function showExamined(s, index) {
+  const pd = s.pending;
+  pd.examine = { index };
+  log(s, `${nameOf(s, pd.target)} mostra uma carta para ${nameOf(s, pd.actor)}, em segredo.`);
+  setPhase(s, 'examineDecide');
 }
 
 function endTurn(s) {
@@ -353,12 +430,20 @@ function requireResponder(s, p) {
   if (pd.passed.includes(p.id)) fail('Você já respondeu.');
 }
 
+// Na janela de "duvidar da ação", o alvo de uma ação que só ele pode bloquear
+// (Assassinar, Extorquir) já pode escolher bloquear direto.
+function canPreBlock(s, p) {
+  const pd = s.pending;
+  if (s.phase !== 'challengeAction' || pd.target !== p.id) return false;
+  return blockedByIn(s, pd.action).length > 0 && !ACTIONS[pd.action].anyoneCanBlock;
+}
+
 const HANDLERS = {
   action(s, p, { action, target }) {
     if (s.phase !== 'action') fail('Não é hora de escolher uma ação.');
     if (currentPlayer(s).id !== p.id) fail('Não é a sua vez.');
     const def = ACTIONS[action];
-    if (!def) fail('Ação desconhecida.');
+    if (!def || (def.claim && !typesOf(s).includes(def.claim))) fail('Ação desconhecida.');
     if (p.coins >= MUST_COUP_AT && action !== 'golpe') fail(`Com ${MUST_COUP_AT} ou mais moedas você é obrigado a dar um Golpe de Estado.`);
     if (p.coins < def.cost) fail(`${def.name} custa ${coins(def.cost)}.`);
     let t = null;
@@ -379,6 +464,8 @@ const HANDLERS = {
       case 'assassinar': text += `diz ser o Assassino, paga 3 moedas e tenta assassinar ${t.name}.`; break;
       case 'extorquir': text += `diz ser o Capitão e tenta extorquir ${t.name}.`; break;
       case 'trocar': text += 'diz ser o Embaixador e quer trocar cartas.'; break;
+      case 'trocarInq': text += 'diz ser o Inquisidor e quer trocar uma carta.'; break;
+      case 'examinar': text += `diz ser o Inquisidor e quer examinar uma carta de ${t.name}.`; break;
     }
     log(s, text);
 
@@ -391,10 +478,7 @@ const HANDLERS = {
     const pd = s.pending;
     pd.passed.push(p.id);
     if (pd.passed.length < pd.responders.length) return;
-
-    if (s.phase === 'challengeAction') return afterActionClaim(s);
-    if (s.phase === 'block') return resolveAction(s);
-    if (s.phase === 'challengeBlock') return CONTINUATIONS.blockStands(s);
+    finishWindow(s);
   },
 
   challenge(s, p) {
@@ -407,14 +491,20 @@ const HANDLERS = {
 
   block(s, p, { card: claim }) {
     requireResponder(s, p);
-    if (s.phase !== 'block') fail('Não é hora de bloquear.');
     const pd = s.pending;
     const def = ACTIONS[pd.action];
-    if (!def.blockedBy.includes(claim)) fail('Essa carta não bloqueia esta ação.');
-    pd.blocker = p.id;
-    pd.blockClaim = claim;
-    log(s, `${p.name} diz ter ${card(claim)} e bloqueia ${def.name}.`);
-    if (!openWindow(s, 'challengeBlock', aliveIds(s, [p.id]))) CONTINUATIONS.blockStands(s);
+    if (!blockedByIn(s, pd.action).includes(claim)) fail('Essa carta não bloqueia esta ação.');
+    if (s.phase === 'challengeAction') {
+      // O alvo já avisa que vai bloquear: conta como "não duvido" da ação, e o
+      // bloqueio entra sozinho se ninguém derrubar a ação antes (ordem oficial).
+      if (!canPreBlock(s, p)) fail('Não é hora de bloquear.');
+      pd.preBlock = { player: p.id, card: claim };
+      pd.passed.push(p.id);
+      if (pd.passed.length >= pd.responders.length) finishWindow(s);
+      return;
+    }
+    if (s.phase !== 'block') fail('Não é hora de bloquear.');
+    applyBlock(s, p, claim);
   },
 
   reveal(s, p, { cardIndex }) {
@@ -446,22 +536,128 @@ const HANDLERS = {
     hiddenIndexes(p).forEach((ci, k) => { p.cards[ci].type = kept[k]; });
     s.deck.push(...returned);
     shuffle(s.deck);
-    log(s, `${p.name} devolve ${returned.length} cartas ao baralho.`);
+    log(s, `${p.name} devolve ${returned.length === 1 ? '1 carta' : `${returned.length} cartas`} ao baralho.`);
+    endTurn(s);
+  },
+
+  examineShow(s, p, { cardIndex }) {
+    if (s.phase !== 'examineChoose') fail('Ninguém está examinando suas cartas agora.');
+    if (s.pending.target !== p.id) fail('Não é você quem mostra a carta.');
+    const c = p.cards[cardIndex];
+    if (!c || c.revealed) fail('Escolha uma das suas cartas escondidas.');
+    showExamined(s, cardIndex);
+  },
+
+  examineDecide(s, p, { swap }) {
+    if (s.phase !== 'examineDecide') fail('Não há carta para decidir agora.');
+    const pd = s.pending;
+    if (pd.actor !== p.id) fail('Não é você quem examina.');
+    const t = getPlayer(s, pd.target);
+    const idx = pd.examine.index;
+    if (swap) {
+      swapProvenCard(s, t, idx);
+      log(s, `${p.name} obriga ${t.name} a devolver a carta mostrada ao baralho e comprar outra.`, 'examineSwap', { actor: p.id, target: t.id, index: idx });
+    } else {
+      log(s, `${p.name} deixa ${t.name} ficar com a carta.`);
+    }
     endTurn(s);
   },
 };
+
+// ---------- saída de jogadores ----------
+
+// Jogador saiu (ou foi expulso) no meio da partida: perde todas as influências
+// e a mesa segue sem ele, seja qual for a fase em que o jogo estava.
+function forfeit(s, playerId, { kicked = false } = {}) {
+  const p = getPlayer(s, playerId);
+  if (!p || p.left) return false;
+  p.left = true;
+  if (s.phase === 'gameOver') return true;
+  const wasAlive = isAlive(p);
+  const pd = s.pending;
+
+  // Embaixador no meio da troca: as cartas compradas voltam ao baralho.
+  if (s.phase === 'exchange' && pd.actor === p.id) {
+    s.deck.push(...pd.exchange.options.slice(pd.exchange.keep));
+    shuffle(s.deck);
+    pd.exchange = null;
+  }
+  p.cards.forEach((c) => { c.revealed = true; });
+  log(s, kicked ? `${p.name} foi expulso(a) pelo anfitrião.` : `${p.name} saiu da partida.`, 'left', { who: p.id, kicked });
+  s.seq++;
+  if (!wasAlive) return true;
+  if (checkWinner(s)) return true;
+
+  switch (s.phase) {
+    case 'action':
+      if (currentPlayer(s).id === p.id) endTurn(s);
+      break;
+    case 'challengeAction':
+    case 'block':
+    case 'challengeBlock':
+      if (pd.actor === p.id) { actorGone(s); break; }
+      if (s.phase === 'challengeBlock' && pd.blocker === p.id) {
+        log(s, `O bloqueio de ${p.name} foi retirado.`);
+        resolveAction(s);
+        break;
+      }
+      if (pd.preBlock?.player === p.id) pd.preBlock = null;
+      pd.responders = pd.responders.filter((id) => id !== p.id);
+      pd.passed = pd.passed.filter((id) => id !== p.id);
+      if (pd.passed.length >= pd.responders.length) finishWindow(s);
+      break;
+    case 'loseInfluence':
+      if (pd.loser === p.id) {
+        const then = pd.then;
+        pd.loser = null; pd.lossReason = null; pd.lossInfo = null; pd.then = null;
+        runContinuation(s, then);
+      }
+      break;
+    case 'exchange':
+      if (pd.actor === p.id) endTurn(s);
+      break;
+    case 'examineChoose':
+    case 'examineDecide':
+      if (pd.actor === p.id) actorGone(s);
+      else if (pd.target === p.id) endTurn(s);
+      break;
+  }
+  return true;
+}
+
+// Jogada padrão para quem está desconectado há muito tempo e travando a mesa.
+function defaultIntent(s, playerId) {
+  const p = getPlayer(s, playerId);
+  if (!p || p.left || !isAlive(p) || s.phase === 'gameOver') return null;
+  const pd = s.pending;
+  if (s.phase === 'action' && currentPlayer(s).id === p.id) {
+    if (p.coins >= MUST_COUP_AT) {
+      const targets = aliveIds(s, [p.id]);
+      return { type: 'action', action: 'golpe', target: targets[Math.floor(rng() * targets.length)], step: s.step };
+    }
+    return { type: 'action', action: 'renda', step: s.step };
+  }
+  if (RESPONSE_PHASES.includes(s.phase) && pd.responders.includes(p.id) && !pd.passed.includes(p.id)) return { type: 'pass', step: s.step };
+  if (s.phase === 'loseInfluence' && pd.loser === p.id) return { type: 'reveal', cardIndex: hiddenIndexes(p)[0], step: s.step };
+  if (s.phase === 'exchange' && pd.actor === p.id) {
+    return { type: 'exchange', keep: Array.from({ length: pd.exchange.keep }, (_, i) => i), step: s.step };
+  }
+  if (s.phase === 'examineChoose' && pd.target === p.id) return { type: 'examineShow', cardIndex: hiddenIndexes(p)[0], step: s.step };
+  if (s.phase === 'examineDecide' && pd.actor === p.id) return { type: 'examineDecide', swap: false, step: s.step };
+  return null;
+}
 
 // ---------- visão filtrada (o que cada jogador pode ver) ----------
 
 function getOptions(s, viewerId) {
   const p = getPlayer(s, viewerId);
-  const o = { actions: null, respond: null, reveal: null, exchange: null };
+  const o = { actions: null, respond: null, reveal: null, exchange: null, examineShow: null, examineDecide: null };
   if (!p || s.phase === 'gameOver') return o;
   const pd = s.pending;
 
   if (s.phase === 'action' && currentPlayer(s).id === p.id) {
     const targets = aliveIds(s, [p.id]);
-    o.actions = Object.entries(ACTIONS).map(([id, def]) => {
+    o.actions = Object.entries(ACTIONS).filter(([, def]) => !def.claim || typesOf(s).includes(def.claim)).map(([id, def]) => {
       let reason = null;
       if (p.coins >= MUST_COUP_AT && id !== 'golpe') reason = `Com ${MUST_COUP_AT}+ moedas o Golpe é obrigatório`;
       else if (p.coins < def.cost) reason = `Precisa de ${coins(def.cost)}`;
@@ -470,22 +666,33 @@ function getOptions(s, viewerId) {
   }
 
   if (RESPONSE_PHASES.includes(s.phase) && pd.responders.includes(p.id) && !pd.passed.includes(p.id)) {
+    const early = canPreBlock(s, p);
     o.respond = {
       canChallenge: s.phase !== 'block',
-      blockCards: s.phase === 'block' ? ACTIONS[pd.action].blockedBy : [],
+      blockCards: s.phase === 'block' || early ? blockedByIn(s, pd.action) : [],
+      early,
     };
   }
 
   if (s.phase === 'loseInfluence' && pd.loser === p.id) o.reveal = hiddenIndexes(p);
-  if (s.phase === 'exchange' && pd.actor === p.id) o.exchange = { ...pd.exchange };
+  if (s.phase === 'exchange' && pd.actor === p.id) o.exchange = { ...pd.exchange, action: pd.action };
+  if (s.phase === 'examineChoose' && pd.target === p.id) o.examineShow = hiddenIndexes(p);
+  if (s.phase === 'examineDecide' && pd.actor === p.id) {
+    o.examineDecide = { target: pd.target, index: pd.examine.index, card: getPlayer(s, pd.target).cards[pd.examine.index].type };
+  }
   return o;
 }
 
 function getView(s, viewerId, logLimit = 150) {
   let pending = null;
   if (s.pending) {
-    const { exchange, then, ...rest } = s.pending;
-    pending = { ...rest, waitingFor: rest.responders.filter((id) => !rest.passed.includes(id)) };
+    const { exchange, then, preBlock, examine, ...rest } = s.pending;
+    pending = {
+      ...rest,
+      waitingFor: rest.responders.filter((id) => !rest.passed.includes(id)),
+      // O bloqueio antecipado é segredo: só quem declarou sabe.
+      myPreBlock: preBlock && preBlock.player === viewerId ? preBlock.card : null,
+    };
   }
   return {
     you: viewerId,
@@ -494,10 +701,13 @@ function getView(s, viewerId, logLimit = 150) {
       name: p.name,
       coins: p.coins,
       alive: isAlive(p),
+      left: !!p.left,
       cards: p.cards.map((c) => (c.revealed || p.id === viewerId ? { type: c.type, revealed: c.revealed } : { type: null, revealed: false })),
     })),
     deckCount: s.deck.length,
     copies: s.copies ?? 3,
+    variant: s.variant || 'classico',
+    cardTypes: typesOf(s),
     turn: currentPlayer(s).id,
     turnNumber: s.turnNumber,
     phase: s.phase,
@@ -511,9 +721,9 @@ function getView(s, viewerId, logLimit = 150) {
 }
 
 const api = {
-  CARD_TYPES, CARD_NAMES, copiesFor, MODES, STARTING_COINS, MUST_COUP_AT, MIN_PLAYERS, MAX_PLAYERS,
-  ACTIONS, RESPONSE_PHASES, getPlayer, hiddenIndexes, isAlive, currentPlayer,
-  createGame, applyIntent, getOptions, getView,
+  CARD_TYPES, CARD_NAMES, VARIANTS, cardTypesFor, copiesFor, MODES, STARTING_COINS, MUST_COUP_AT, MIN_PLAYERS, MAX_PLAYERS,
+  ACTIONS, RESPONSE_PHASES, EXAMINE_PHASES, getPlayer, hiddenIndexes, isAlive, currentPlayer,
+  createGame, applyIntent, getOptions, getView, forfeit, defaultIntent,
 };
 if (typeof module === 'object' && module.exports) module.exports = api;
 else root.JogoEngine = api;

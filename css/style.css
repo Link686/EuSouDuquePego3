@@ -147,6 +147,11 @@ button.block { width: 100%; }
 .c-capitao    { --c1: #2369a8; --c2: #0d2c4d; }
 .c-embaixador { --c1: #2f8a4f; --c2: #123b20; }
 .c-condessa   { --c1: #bd3832; --c2: #561210; }
+.c-inquisidor { --c1: #56679a; --c2: #161c35; }
+.c-renda      { --c1: #9a7b2c; --c2: #3b2c08; }
+.c-ajuda      { --c1: #2a8a92; --c2: #0c3438; }
+.c-golpe      { --c1: #c0621f; --c2: #4f1f05; }
+.pc-name.xlong { font-size: 10cqw; letter-spacing: -.01em; }
 
 /* carta perdida: virada para cima, apagada e riscada */
 .pc.dead { filter: grayscale(.8) brightness(.65); }
@@ -199,6 +204,19 @@ button.block { width: 100%; }
 .cardbtn-label { font-weight: 700; font-size: .85rem; line-height: 1.1; text-align: center; }
 .cardbtn-sub { font-size: .7rem; color: var(--muted); text-align: center; line-height: 1.1; }
 
+.action-group + .action-group { margin-top: 14px; padding-top: 12px; border-top: 1px dashed var(--line); }
+.group-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+.group-head b { font-family: var(--serif); color: var(--gold); font-size: .95rem; }
+.group-head span { font-size: .75rem; color: var(--muted); }
+.cardbtn.forced .pc { box-shadow: 0 0 0 3px var(--gold), 0 0 18px rgba(226,189,107,.6); border-radius: 8%; }
+.cardbtn.forced .cardbtn-sub { color: var(--gold); font-weight: 700; }
+.examined { width: 120px; margin: 4px auto; }
+.early-note { font-size: .85rem; background: rgba(106,169,224,.14); border-left: 3px solid #6aa9e0; padding: 8px 10px; border-radius: 6px; }
+.topbar-btns { display: inline-flex; gap: 6px; }
+.icon-btn { padding: 6px 10px; min-height: 0; }
+.settings-list li { gap: 10px; }
+.settings-danger { margin-top: 18px; }
+.seat-tag.tag-saiu { background: #555; color: #ddd; }
 .gen-actions { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
 .tile { display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 10px 6px; text-align: center; line-height: 1.15; }
 .tile b { font-size: .9rem; }

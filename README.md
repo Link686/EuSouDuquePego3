@@ -9,7 +9,25 @@ Jogo de blefe para jogar com os amigos, cada um no seu celular (2 a 15 jogadores
 - Um jogador cria a sala e vira o **anfitrião**: o navegador dele guarda o estado oficial da partida e aplica as regras.
 - Os outros entram com o código da sala (ou pelo link de convite) e se conectam direto ao anfitrião via WebRTC, usando [PeerJS](https://peerjs.com/). O servidor público do PeerJS só serve para "apresentar" os navegadores; as jogadas não passam por ele.
 - Cada convidado recebe apenas a sua visão do jogo (as cartas dos outros não são enviadas).
-- Se um convidado recarregar a página, ele volta sozinho para o mesmo lugar. Se o anfitrião recarregar, pode usar **Retomar sala** e a partida continua.
+- Se um convidado recarregar a página, ele volta sozinho para o mesmo lugar. Se fechar a aba ou o navegador, ao abrir o jogo de novo aparece **Voltar para a partida**. Em outro navegador/celular, basta entrar com exatamente o mesmo nome. Se o anfitrião recarregar, pode usar **Retomar sala** e a partida continua.
+- O botão voltar do celular/navegador não tira ninguém da partida: ele pede confirmação. Sair e expulsar ficam no menu ⚙️.
+- Quem cai da internet tem 30 s para voltar; depois disso o anfitrião joga por essa pessoa (passa, Renda, revela a primeira carta…) para a mesa não travar. Quem sai pelo menu (ou é expulso) perde as cartas e a partida segue sem essa pessoa.
+
+### Mesmo Wi-Fi não conecta?
+
+Muitos roteadores não deixam dois aparelhos da mesma rede se ligarem direto pelo endereço público (sem *hairpin NAT*) ou isolam os aparelhos entre si. Aí a ligação precisa passar por um servidor TURN. O jogo já usa os servidores TURN públicos do PeerJS, mas eles podem ficar lentos. Soluções:
+
+- Na hora: um dos dois usa os dados móveis.
+- Definitivo: crie um TURN grátis (por exemplo, Metered ou Cloudflare) e defina as credenciais antes de carregar `js/net.js` no `index.html`:
+
+```html
+<script>
+  window.JOGO_ICE_SERVERS = [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: ['turn:SEU_SERVIDOR:3478', 'turns:SEU_SERVIDOR:443?transport=tcp'], username: 'USUARIO', credential: 'SENHA' },
+  ];
+</script>
+```
 
 > O anfitrião tem o estado completo no navegador dele, então tecnicamente poderia espiar as cartas. É o preço de não ter servidor: jogue com quem você confia.
 
@@ -36,10 +54,15 @@ Settings → Pages → *Deploy from a branch* → branch `master`, pasta `/ (roo
 - 5 personagens (Duque, Assassino, Capitão, Embaixador, Condessa), 2 cartas e 2 moedas por jogador.
 - Cópias de cada carta: 3 (até 6 jogadores), 4 (7–8) ou 5 (9–10).
 - Modo Festa (regra da casa, até 15 jogadores): 6 cópias com 11–12 e 7 com 13–15.
+- Modo **Inquisidor** (escolhido na sala, vale com Clássico ou Festa): o Inquisidor entra no lugar do Embaixador.
+  - **Trocar:** compra 1 carta do baralho e escolhe com quais fica, devolvendo 1.
+  - **Examinar:** o alvo escolhe uma carta e mostra só para o Inquisidor, que decide se o alvo fica com ela ou a devolve ao baralho e compra outra.
+  - Bloqueia Extorsão (junto com o Capitão). As duas ações podem ser contestadas, não bloqueadas.
 - 2 jogadores: quem começa recebe só 1 moeda (regra oficial).
 - Ações: Renda, Ajuda Externa, Golpe de Estado (7), Taxar, Assassinar (3), Extorquir, Trocar.
 - Com 10+ moedas o Golpe de Estado é obrigatório.
-- Contestação de ações e de bloqueios por qualquer jogador; quem prova ter a carta a devolve ao baralho e compra outra.
+- Contestação de ações e de bloqueios por qualquer jogador; quem prova ter a carta a devolve ao baralho, embaralha e compra outra (regra oficial).
+- O alvo de Assassinar/Extorquir pode bloquear já na hora de duvidar. O bloqueio fica em segredo e só entra se ninguém derrubar a ação antes (a ordem oficial continua valendo).
 - Bloqueios: Duque bloqueia Ajuda Externa (qualquer jogador); Condessa bloqueia Assassinato; Capitão ou Embaixador bloqueiam Extorsão (só o alvo).
 - Assassinato contestado com sucesso devolve as 3 moedas; assassinato bloqueado não devolve.
 - Perda dupla de influência (ex.: Condessa falsa contestada + assassinato) funciona.
