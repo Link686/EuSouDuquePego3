@@ -210,6 +210,9 @@ button.block { width: 100%; }
 .group-head span { font-size: .75rem; color: var(--muted); }
 .cardbtn.forced .pc { box-shadow: 0 0 0 3px var(--gold), 0 0 18px rgba(226,189,107,.6); border-radius: 8%; }
 .cardbtn.forced .cardbtn-sub { color: var(--gold); font-weight: 700; }
+.netstrip { background: rgba(106,169,224,.18); border: 1px solid #6aa9e0; color: var(--text); border-radius: 12px; padding: 8px 12px; margin-bottom: 10px; font-size: .88rem; }
+.seat-picks { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
+.seat-picks button { text-align: left; }
 .examined { width: 120px; margin: 4px auto; }
 .early-note { font-size: .85rem; background: rgba(106,169,224,.14); border-left: 3px solid #6aa9e0; padding: 8px 10px; border-radius: 6px; }
 .topbar-btns { display: inline-flex; gap: 6px; }
@@ -661,3 +664,53 @@ body.in-game #app { padding-bottom: calc(var(--hand-visible) + 56px + env(safe-a
 #toast.ok { background: #1f8f4e; }
 
 .disclaimer { margin: 18px 4px 8px; font-size: .75rem; line-height: 1.4; color: var(--muted); text-align: center; opacity: .8; }
+
+/* ---------- Reações ---------- */
+#reactbar {
+  position: fixed; right: 12px; z-index: 18;
+  bottom: calc(16px + env(safe-area-inset-bottom));
+  display: flex; flex-direction: column; align-items: flex-end; gap: 8px;
+  pointer-events: none;
+}
+#reactbar[hidden] { display: none; }
+body.in-game #reactbar { bottom: calc(var(--hand-visible) + 52px + env(safe-area-inset-bottom)); }
+.react-fab {
+  pointer-events: auto; width: 48px; height: 48px; min-height: 0; padding: 0; border-radius: 50%;
+  font-size: 1.4rem; line-height: 1; display: grid; place-items: center;
+  background: rgba(5, 14, 10, .85); border: 1px solid var(--gold); box-shadow: 0 4px 14px rgba(0,0,0,.5);
+}
+.react-fab.on { background: var(--gold); }
+.react-panel {
+  pointer-events: auto; width: min(340px, calc(100vw - 24px)); max-height: 60dvh; overflow-y: auto;
+  padding: 10px; border-radius: 16px; border: 1px solid var(--gold);
+  background: linear-gradient(#173b2e, #0d241c); box-shadow: 0 8px 28px rgba(0,0,0,.6);
+}
+.react-panel[hidden] { display: none; }
+.react-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.react-pick {
+  min-height: 0; padding: 8px; font-size: .85rem; text-align: left; line-height: 1.2;
+  border-radius: 10px; overflow-wrap: anywhere;
+}
+.react-form { display: flex; gap: 6px; margin-top: 8px; }
+.react-form input { flex: 1; min-width: 0; }
+.react-form button { min-height: 0; padding: 8px 12px; }
+
+#reactions {
+  position: fixed; right: 12px; z-index: 45; pointer-events: none;
+  bottom: calc(76px + env(safe-area-inset-bottom));
+  display: flex; flex-direction: column; align-items: flex-end; gap: 6px;
+  max-width: min(78vw, 360px);
+}
+body.in-game #reactions { bottom: calc(var(--hand-visible) + 112px + env(safe-area-inset-bottom)); }
+.react-bubble {
+  padding: 7px 12px; border-radius: 14px 14px 4px 14px; font-size: .92rem; line-height: 1.25;
+  background: rgba(5, 14, 10, .9); border: 1px solid var(--line); color: var(--text);
+  box-shadow: 0 4px 14px rgba(0,0,0,.5); overflow-wrap: anywhere;
+  animation: react-in .25s ease-out;
+  transition: opacity .4s ease, transform .4s ease;
+}
+.react-bubble b { color: var(--gold); margin-right: 6px; }
+.react-bubble.mine { border-color: var(--gold); }
+.react-bubble.out { opacity: 0; transform: translateY(-10px); }
+@keyframes react-in { from { opacity: 0; transform: translateY(12px) scale(.9); } to { opacity: 1; transform: none; } }
+@media (prefers-reduced-motion: reduce) { .react-bubble { animation: none; transition: none; } }

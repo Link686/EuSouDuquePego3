@@ -2,7 +2,7 @@
   "name": "eusouduquepego3",
   "private": true,
   "scripts": {
-    "test": "node --test tests/engine.test.mjs",
+    "test": "node --test tests/engine.test.mjs tests/net.test.mjs",
     "start": "npx --yes serve ."
   }
 }

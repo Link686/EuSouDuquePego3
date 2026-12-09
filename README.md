@@ -9,9 +9,14 @@ Jogo de blefe para jogar com os amigos, cada um no seu celular (2 a 15 jogadores
 - Um jogador cria a sala e vira o **anfitrião**: o navegador dele guarda o estado oficial da partida e aplica as regras.
 - Os outros entram com o código da sala (ou pelo link de convite) e se conectam direto ao anfitrião via WebRTC, usando [PeerJS](https://peerjs.com/). O servidor público do PeerJS só serve para "apresentar" os navegadores; as jogadas não passam por ele.
 - Cada convidado recebe apenas a sua visão do jogo (as cartas dos outros não são enviadas).
-- Se um convidado recarregar a página, ele volta sozinho para o mesmo lugar. Se fechar a aba ou o navegador, ao abrir o jogo de novo aparece **Voltar para a partida**. Em outro navegador/celular, basta entrar com exatamente o mesmo nome. Se o anfitrião recarregar, pode usar **Retomar sala** e a partida continua.
+- Se um convidado recarregar a página, ele volta sozinho para o mesmo lugar. Se fechar a aba ou o navegador, ao abrir o jogo de novo aparece **Voltar para a partida**. Se o anfitrião recarregar, pode usar **Retomar sala** e a partida continua.
+- Quem tenta entrar com a partida em andamento (outro celular, outro navegador) fica aguardando: o anfitrião escolhe **colocar no lugar de um jogador** (quem caiu aparece destacado) ou **recusar**.
 - O botão voltar do celular/navegador não tira ninguém da partida: ele pede confirmação. Sair e expulsar ficam no menu ⚙️.
-- Quem cai da internet tem 30 s para voltar; depois disso o anfitrião joga por essa pessoa (passa, Renda, revela a primeira carta…) para a mesa não travar. Quem sai pelo menu (ou é expulso) perde as cartas e a partida segue sem essa pessoa.
+- Trocar de app ou apagar a tela não derruba ninguém: ao voltar, o celular pede o estado atual ao anfitrião. Durante a partida o jogo pede para a tela ficar acesa.
+- O jogo nunca joga nem tira ninguém sozinho. Se a mesa fica esperando alguém que caiu, depois de 30 s o anfitrião recebe um aviso e decide: **Esperar mais** (o aviso volta depois de mais 30 s), **Tirar da partida** (a pessoa perde as cartas e o jogo segue) ou **Só desta vez, jogar por ela** (passa, Renda, revela a primeira carta…). Para alguém conectado mas parado, o mesmo aviso aparece depois de 45 s. O tempo conta a partir de quando a mesa começou a esperar, então conexão oscilando não reinicia a contagem. Quem sai pelo menu (ou é expulso) perde as cartas e a partida segue sem essa pessoa.
+- Extorquir: leva 2 moedas, ou 1 se o alvo só tiver 1. Quem está sem moedas não pode ser alvo.
+- O PeerJS recusa mensagens a partir de 16300 bytes. Por isso toda mensagem acima de 15000 bytes é quebrada em pedaços (medidos em bytes, contando acentos e emojis), e cada convidado recebe só as jogadas novas do histórico (o celular vai juntando o resto). Se um envio falha ou o canal está entupido, o estado mais novo é reenviado no segundo seguinte, sem buraco no histórico. `tests/net.test.mjs` joga partidas inteiras de 8 e 15 jogadores conferindo esse limite.
+- Reações: o botão 💬 abre frases prontas ou um texto curto (até 40 letras). Aparecem por alguns segundos na tela de todos, com o nome de quem mandou, e não entram no histórico. Há um intervalo mínimo de 1,5 s entre reações da mesma pessoa.
 
 ### Mesmo Wi-Fi não conecta?
 

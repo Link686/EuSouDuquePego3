@@ -273,10 +273,12 @@ function resolveAction(s) {
       log(s, `${actor.name} recebe 3 moedas de Taxa.`);
       return endTurn(s);
     case 'extorquir': {
-      const amount = Math.min(2, target.coins);
+      // Regra oficial: leva 2; se o alvo só tem 1, leva 1.
+      const amount = Math.min(2, Math.max(0, target.coins));
       target.coins -= amount;
       actor.coins += amount;
-      log(s, `${actor.name} extorque ${coins(amount)} de ${target.name}.`, 'stolen', { actor: actor.id, target: target.id, amount });
+      if (amount === 0) log(s, `${target.name} não tinha moedas. ${actor.name} não leva nada.`);
+      else log(s, `${actor.name} extorque ${coins(amount)} de ${target.name}${amount < 2 ? ' (era tudo o que tinha)' : ''}.`, 'stolen', { actor: actor.id, target: target.id, amount });
       return endTurn(s);
     }
     case 'golpe':
@@ -333,6 +335,11 @@ function endTurn(s) {
 function checkWinner(s) {
   const alive = s.players.filter(isAlive);
   if (alive.length > 1) return false;
+  // Partida acabou no meio de uma troca: as cartas compradas voltam ao baralho.
+  if (s.phase === 'exchange' && s.pending?.exchange) {
+    s.deck.push(...s.pending.exchange.options.slice(s.pending.exchange.keep));
+    s.pending.exchange = null;
+  }
   setPhase(s, 'gameOver');
   s.pending = null;
   s.winner = alive[0]?.id ?? null;
@@ -450,6 +457,7 @@ const HANDLERS = {
     if (def.needsTarget) {
       t = getPlayer(s, target);
       if (!t || t.id === p.id || !isAlive(t)) fail('Escolha um alvo válido.');
+      if (action === 'extorquir' && t.coins <= 0) fail(`${t.name} não tem moedas para extorquir.`);
     }
 
     p.coins -= def.cost;
@@ -568,7 +576,7 @@ const HANDLERS = {
 
 // Jogador saiu (ou foi expulso) no meio da partida: perde todas as influências
 // e a mesa segue sem ele, seja qual for a fase em que o jogo estava.
-function forfeit(s, playerId, { kicked = false } = {}) {
+function forfeit(s, playerId, { kicked = false, dropped = false } = {}) {
   const p = getPlayer(s, playerId);
   if (!p || p.left) return false;
   p.left = true;
@@ -583,7 +591,9 @@ function forfeit(s, playerId, { kicked = false } = {}) {
     pd.exchange = null;
   }
   p.cards.forEach((c) => { c.revealed = true; });
-  log(s, kicked ? `${p.name} foi expulso(a) pelo anfitrião.` : `${p.name} saiu da partida.`, 'left', { who: p.id, kicked });
+  const text = dropped ? `${p.name} caiu e o anfitrião tirou da partida.`
+    : kicked ? `${p.name} foi expulso(a) pelo anfitrião.` : `${p.name} saiu da partida.`;
+  log(s, text, 'left', { who: p.id, kicked });
   s.seq++;
   if (!wasAlive) return true;
   if (checkWinner(s)) return true;
@@ -659,9 +669,12 @@ function getOptions(s, viewerId) {
     const targets = aliveIds(s, [p.id]);
     o.actions = Object.entries(ACTIONS).filter(([, def]) => !def.claim || typesOf(s).includes(def.claim)).map(([id, def]) => {
       let reason = null;
+      // Extorquir só faz sentido em quem tem moedas.
+      const valid = id === 'extorquir' ? targets.filter((t) => getPlayer(s, t).coins > 0) : targets;
       if (p.coins >= MUST_COUP_AT && id !== 'golpe') reason = `Com ${MUST_COUP_AT}+ moedas o Golpe é obrigatório`;
       else if (p.coins < def.cost) reason = `Precisa de ${coins(def.cost)}`;
-      return { id, name: def.name, claim: def.claim, cost: def.cost, needsTarget: def.needsTarget, targets: def.needsTarget ? targets : [], enabled: !reason, reason };
+      else if (def.needsTarget && valid.length === 0) reason = 'Ninguém tem moedas';
+      return { id, name: def.name, claim: def.claim, cost: def.cost, needsTarget: def.needsTarget, targets: def.needsTarget ? valid : [], enabled: !reason, reason };
     });
   }
 

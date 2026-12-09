@@ -2,7 +2,10 @@
 'use strict';
 // Interface. Re-renderiza a tela a cada mudança de estado.
 const { ACTIONS, VARIANTS, cardTypesFor, MIN_PLAYERS, MODES, MUST_COUP_AT } = window.JogoEngine;
-const { HostSession, ClientSession, HOST_ID, loadSavedHost, clearSavedHost, loadSavedClient, saveClient, clearSavedClient } = window.JogoNet;
+const {
+  HostSession, ClientSession, HOST_ID, loadSavedHost, clearSavedHost, loadSavedClient, saveClient, clearSavedClient,
+  REACTIONS, REACTION_MAX_CHARS,
+} = window.JogoNet;
 const { CHARS, face, back } = window.JogoCards;
 
 const $app = document.getElementById('app');
@@ -10,6 +13,8 @@ const $toast = document.getElementById('toast');
 const $sheet = document.getElementById('sheet');
 const $modal = document.getElementById('modal');
 const $notice = document.getElementById('notice');
+const $reactions = document.getElementById('reactions');
+const $reactbar = document.getElementById('reactbar');
 
 const ui = {
   session: null,
@@ -57,8 +62,10 @@ const coin = (n) => `<span class="coinpill"><i class="coin"></i>${n}</span>`;
 
 function callbacks() {
   return {
-    onUpdate({ lobby, view, msLeft }) {
+    onUpdate({ lobby, view, msLeft, gameId, host }) {
       ui.lobby = lobby;
+      ui.host = host || null;
+      const fresh = mergeLog(view, gameId);
       const stepChanged = !view || view.step !== ui.view?.step;
       if (stepChanged) {
         ui.exchangeSel = [];
@@ -67,9 +74,9 @@ function callbacks() {
       }
       ui.busy = false;
       ui.lobbyAt = Date.now();
-      if (view && ui.session?.role === 'client') saveClient(ui.session.code, ui.session.name);
-      cardSwapNotice(view);
-      notifyEvents(view);
+      if (view && ui.session?.role === 'client' && !document.hidden) saveClient(ui.session.code, ui.session.name);
+      cardSwapNotice(view, fresh);
+      notifyEvents(view, fresh);
       ui.deltas = {};
       if (view && ui.view) {
         for (const p of view.players) {
@@ -84,6 +91,7 @@ function callbacks() {
       if (ui.sheet === 'history') refreshHistory();
       if (ui.sheet === 'settings') openSettings();
       if (stepChanged && myTask(view)) attention();
+      keepAwake(!!view && view.phase !== 'gameOver');
     },
     onStatus(st) {
       ui.status = st;
@@ -102,8 +110,42 @@ function callbacks() {
       if (ui.sheet) closeRules();
       resetToHome();
     },
+    onReaction(msg) {
+      showReaction(msg);
+    },
   };
 }
+
+// O anfitrião manda só as jogadas novas; aqui elas são guardadas em ordem.
+// Retorna as que chegaram agora (null na primeira mensagem de uma partida,
+// para não repetir cenas antigas ao entrar ou reconectar).
+function mergeLog(view, gameId) {
+  if (!view) { ui.logs = []; ui.logGame = null; return null; }
+  const first = gameId !== ui.logGame || !ui.logs;
+  if (first) { ui.logs = []; ui.logGame = gameId; }
+  const last = ui.logs.length ? ui.logs[ui.logs.length - 1].n : 0;
+  const fresh = view.log.filter((e) => e.n > last);
+  ui.logs.push(...fresh);
+  if (ui.logs.length > 400) ui.logs.splice(0, ui.logs.length - 400);
+  return first ? null : fresh;
+}
+
+// Mantém a tela acesa durante a partida (o celular não bloqueia enquanto espera).
+let wakeLock = null;
+let wantAwake = false;
+async function keepAwake(on) {
+  wantAwake = on;
+  try {
+    if (on && !wakeLock && navigator.wakeLock && document.visibilityState === 'visible') {
+      wakeLock = await navigator.wakeLock.request('screen');
+      wakeLock.addEventListener('release', () => { wakeLock = null; });
+    } else if (!on && wakeLock) {
+      await wakeLock.release();
+      wakeLock = null;
+    }
+  } catch { /* sem suporte ou recusado: segue normal */ }
+}
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && wantAwake) keepAwake(true); });
 
 function hostGame(saved = null) {
   const name = readName();
@@ -115,13 +157,13 @@ function hostGame(saved = null) {
   ui.session.publish();
 }
 
-function joinGame(code, name) {
+function joinGame(code, name, rejoin = false) {
   code = (code || '').trim().toUpperCase();
   if (code.length < 4) return toast('Digite o código da sala.');
   if (!name) return;
-  ui.session = new ClientSession({ code, name, ...callbacks() });
+  ui.session = new ClientSession({ code, name, rejoin, ...callbacks() });
   saveClient(code, name);
-  try { sessionStorage.setItem('esdp3.tab', code); } catch { /* ignora */ }
+  try { sessionStorage.setItem('esdp3.tab', JSON.stringify({ code, name })); } catch { /* ignora */ }
   ui.session.start();
   setUrlCode(code);
   armBackGuard();
@@ -132,6 +174,8 @@ function resetToHome() {
   ui.session = null;
   ui.lobby = null;
   ui.view = null;
+  ui.host = null;
+  keepAwake(false);
   ui.status = { state: 'offline', message: null };
   setUrlCode(null);
   try { history.replaceState(null, '', location.href); } catch { /* ignora */ }
@@ -186,6 +230,7 @@ window.addEventListener('popstate', () => {
   if (!ui.session) return;
   armBackGuard();
   // Voltar fecha o que estiver aberto em cima da mesa; só depois pergunta se quer sair.
+  if (reactOpen) return setReactOpen(false);
   if (ui.modal) return closeModal(true);
   if (ui.sheet) return closeRules();
   if (noticeState.open) return showNextNotice();
@@ -247,10 +292,93 @@ function shareLink() {
   return url.toString();
 }
 
+// ---------- reações ----------
+// Botão flutuante + lista. Fica fora do #app para que as atualizações da mesa
+// não apaguem o que a pessoa está digitando.
+
+const REACTION_SHOW_MS = 4500;
+const REACTION_MAX_VISIBLE = 4;
+let reactOpen = false;
+
+function buildReactBar() {
+  $reactbar.innerHTML = `
+    <div class="react-panel" id="reactPanel" hidden>
+      <div class="react-grid">
+        ${REACTIONS.map((r, i) => `<button type="button" class="react-pick" data-react="${i}">${esc(r)}</button>`).join('')}
+      </div>
+      <form class="react-form" id="reactForm" autocomplete="off">
+        <input id="reactText" type="text" maxlength="${REACTION_MAX_CHARS}" enterkeyhint="send"
+          placeholder="Ou escreva (até ${REACTION_MAX_CHARS} letras)" aria-label="Escrever reação">
+        <button type="submit" class="primary">Enviar</button>
+      </form>
+    </div>
+    <button type="button" class="react-fab" id="reactFab" aria-label="Reações" aria-expanded="false">💬</button>`;
+}
+buildReactBar();
+const $reactPanel = document.getElementById('reactPanel');
+const $reactFab = document.getElementById('reactFab');
+const $reactText = document.getElementById('reactText');
+
+function setReactOpen(open) {
+  reactOpen = open;
+  $reactPanel.hidden = !open;
+  $reactFab.setAttribute('aria-expanded', String(open));
+  $reactFab.classList.toggle('on', open);
+  if (!open) { $reactText.value = ''; $reactText.blur(); }
+}
+
+// Mostra o botão só quando há uma sala (sala de espera ou partida).
+function syncReactBar() {
+  const show = !!(ui.session && ui.lobby);
+  $reactbar.hidden = !show;
+  if (!show && reactOpen) setReactOpen(false);
+  if (!show) $reactions.replaceChildren();
+}
+
+function sendReaction(payload) {
+  const s = ui.session;
+  if (!s) return;
+  const err = s.role === 'host' ? s.react(HOST_ID, payload) : s.react(payload);
+  if (err) { toast(err); return; }
+  setReactOpen(false);
+}
+
+function showReaction({ from, name, text }) {
+  if (!ui.session || !ui.lobby) return;
+  while ($reactions.children.length >= REACTION_MAX_VISIBLE) $reactions.firstElementChild.remove();
+  const el = document.createElement('div');
+  el.className = 'react-bubble' + (from === ui.session.playerId ? ' mine' : '');
+  const who = document.createElement('b');
+  who.textContent = from === ui.session.playerId ? 'Você' : name;
+  const body = document.createElement('span');
+  body.textContent = text;
+  el.append(who, body);
+  $reactions.append(el);
+  setTimeout(() => el.classList.add('out'), REACTION_SHOW_MS);
+  setTimeout(() => el.remove(), REACTION_SHOW_MS + 400);
+}
+
+$reactFab.addEventListener('click', () => {
+  setReactOpen(!reactOpen);
+});
+$reactPanel.addEventListener('click', (e) => {
+  const pick = e.target.closest('[data-react]');
+  if (pick) sendReaction({ preset: Number(pick.dataset.react) });
+});
+document.getElementById('reactForm').addEventListener('submit', (e) => {
+  e.preventDefault();
+  sendReaction({ text: $reactText.value });
+});
+// Toque fora da lista fecha.
+document.addEventListener('pointerdown', (e) => {
+  if (reactOpen && !$reactbar.contains(e.target)) setReactOpen(false);
+});
+
 // ---------- telas ----------
 
 function render() {
   document.body.classList.toggle('in-game', !!(ui.session && ui.lobby && ui.view));
+  syncReactBar();
   if (!ui.view) document.title = 'EuSouDuquePego3';
   if (!ui.session) return renderHome();
   if (!ui.lobby) return renderConnecting();
@@ -267,9 +395,11 @@ function renderConnecting() {
   $app.innerHTML = `
     <h1 class="logo" aria-label="EuSouDuquePego3"><span>EuSou</span><span class="logo-duque">Duque</span><span>Pego<b>3</b></span></h1>
     <div class="panel stack">
-      <p>${st.state === 'erro' ? esc(st.message) : 'Conectando à sala…'}</p>
-      ${st.state === 'lento' ? `<p class="muted small">${esc(st.message)}</p>` : ''}
-      <button class="block" data-do="leaveNow">Voltar</button>
+      ${st.state === 'aguardando' ? `<h2>⏳ Quase lá</h2><p>${esc(st.message)}</p>
+        <p class="muted small">O anfitrião pode colocar você no lugar de um jogador que caiu.</p>`
+        : `<p>${st.state === 'erro' ? esc(st.message) : 'Conectando à sala…'}</p>
+      ${(st.state === 'lento' || st.state === 'reconectando') && st.message ? `<p class="muted small">${esc(st.message)}</p>` : ''}`}
+      <button class="block" data-do="leaveNow">${st.state === 'aguardando' ? 'Desistir' : 'Voltar'}</button>
     </div>`;
 }
 
@@ -390,7 +520,7 @@ function renderLobby() {
 
 function topbar() {
   const st = ui.status.state;
-  const label = { online: 'Conectado', conectando: 'Conectando…', reconectando: 'Reconectando…', lento: 'Conexão lenta…', erro: 'Erro de conexão', offline: 'Offline' }[st] || st;
+  const label = { online: 'Conectado', conectando: 'Conectando…', reconectando: 'Reconectando…', lento: 'Conexão lenta…', aguardando: 'Aguardando…', erro: 'Erro de conexão', offline: 'Offline' }[st] || st;
   return `<div class="topbar">
     <span>Sala <b>${esc(ui.lobby.code)}</b>${ui.view ? ` · Turno ${ui.view.turnNumber}` : ''}
       <span class="dot ${st === 'online' ? '' : 'off'}" title="${label}"></span></span>
@@ -434,7 +564,9 @@ function situation(v) {
   const target = pd?.target ? ` em <b>${esc(nameOf(pd.target))}</b>` : '';
   const waitIds = [...(pd?.waitingFor || []), ...(pd?.loser ? [pd.loser] : []), ...(v.phase === 'exchange' || v.phase === 'examineDecide' ? [pd.actor] : []), ...(v.phase === 'examineChoose' ? [pd.target] : []), ...(v.phase === 'action' ? [v.turn] : [])];
   const away = waitIds.filter((id) => id !== v.you && !connected(id));
-  const awayNote = away.length ? `<p class="muted small">📴 ${away.map((id) => esc(nameOf(id))).join(', ')} caiu. Se não voltar em ${Math.round((ui.lobby?.awayGraceMs ?? 30000) / 1000)}s, a jogada é feita automaticamente${ui.session.role === 'host' ? ' (ou expulse em ⚙️)' : ''}.</p>` : '';
+  const awayNote = away.length ? `<p class="muted small">📴 ${away.map((id) => esc(nameOf(id))).join(', ')} caiu. A mesa espera voltar${ui.session.role === 'host'
+    ? `; se demorar mais de ${Math.round((ui.lobby?.awayGraceMs ?? 30000) / 1000)}s, você decide se espera ou tira da partida`
+    : ', e o anfitrião decide se espera ou tira da partida'}.</p>` : '';
   const waiting = (pd?.waitingFor?.length ? `<p class="muted small">Aguardando: ${pd.waitingFor.map((id) => esc(id === v.you ? 'você' : nameOf(id))).join(', ')}</p>` : '') + awayNote;
   const claimLine = (who, type, what) => `${who} diz: <span class="claim">“${claimText(type)}”</span> ${what}`;
 
@@ -557,6 +689,8 @@ function renderGame() {
         <span class="callout-icon">⚡</span><span class="grow">${esc(task)}</span>
         ${showTimer ? '<span class="timer" data-timer></span>' : '<span aria-hidden="true">↓</span>'}
       </button>` : ''}
+    ${connectionStrip()}
+    ${hostPanel(v)}
 
     <div class="table-head">
       <span class="muted small">Ordem dos turnos →</span>
@@ -574,6 +708,70 @@ function renderGame() {
     ${promptPanel(v, me)}
     ${floatingHand(v, me)}`;
   tickTimer();
+}
+
+// Aviso quando o MEU aparelho perdeu a ligação com o anfitrião.
+function connectionStrip() {
+  const st = ui.status.state;
+  if (ui.session.role === 'host' || st === 'online') return '';
+  return `<div class="netstrip">📡 Reconectando com o anfitrião… Pode esperar aqui, você volta para o mesmo lugar.</div>`;
+}
+
+// Só para o anfitrião: pedidos de entrada e "jogar por alguém" travado.
+let hostRenderTimer;
+function hostPanel(v) {
+  const h = ui.host;
+  if (ui.session.role !== 'host' || !h) return '';
+  let html = '';
+  const seats = v.players.filter((p) => p.id !== HOST_ID && !p.left);
+  for (const r of h.requests) {
+    html += `<div class="panel stack urgent hostreq">
+      <h2>📥 ${esc(r.name)} quer entrar</h2>
+      <p class="muted small">A partida já começou. Se for alguém que caiu e trocou de celular/navegador, coloque no lugar dessa pessoa. Quem estiver no lugar agora perde a ligação.</p>
+      <div class="seat-picks">${seats.map((p) => `
+        <button class="${connected(p.id) ? '' : 'primary'}" data-do="reqAccept" data-req="${r.id}" data-id="${p.id}">
+          No lugar de ${esc(p.name)}<span class="small">${connected(p.id) ? ' · conectado' : ' · caiu'}${p.alive ? '' : ' · eliminado'}</span>
+        </button>`).join('')}</div>
+      <button class="ghost block" data-do="reqDeny" data-req="${r.id}">Recusar</button>
+    </div>`;
+  }
+  // Mesa parada esperando alguém: passado o tempo, o anfitrião decide.
+  // O jogo nunca joga nem tira ninguém sozinho.
+  clearTimeout(hostRenderTimer);
+  if (v.phase !== 'gameOver' && h.waiting?.length) {
+    const now = Date.now();
+    const ready = h.waiting.filter((w) => now >= w.decideAt);
+    const next = Math.min(...h.waiting.filter((w) => now < w.decideAt).map((w) => w.decideAt));
+    if (Number.isFinite(next)) hostRenderTimer = setTimeout(() => { if (ui.view && ui.session?.role === 'host') render(); }, next - now + 200);
+    for (const w of ready) {
+      const n = esc(nameOf(w.id));
+      html += `<div class="panel stack urgent hostdecide">
+        <h2>${w.dropped ? `📴 ${n} caiu` : `⏱ ${n} não está jogando`}</h2>
+        <p class="small">${w.dropped
+          ? `A mesa está esperando ${n} voltar. Você decide: esperar mais um pouco ou tirar da partida para o jogo continuar.`
+          : `A mesa está esperando ${n} há um tempo. Se a pessoa travou, você pode jogar por ela desta vez ou tirar da partida.`}</p>
+        <div class="seat-picks">
+          <button class="primary" data-do="keepWaiting" data-id="${w.id}">⏳ Esperar mais</button>
+          <button class="danger" data-do="dropPlayer" data-id="${w.id}">🚪 Tirar da partida</button>
+        </div>
+        <button class="ghost block small" data-do="forcePlay" data-id="${w.id}">⏩ Só desta vez, jogar por ${n}</button>
+      </div>`;
+    }
+    notifyDecisions(ready.map((w) => w.id));
+  } else notifyDecisions([]);
+  return html;
+}
+
+// Avisa (uma vez) quando aparece alguém novo esperando decisão do anfitrião.
+let decisionsSeen = '';
+function notifyDecisions(ids) {
+  const key = ids.join(',');
+  if (key === decisionsSeen) return;
+  const fresh = ids.filter((id) => !decisionsSeen.split(',').includes(id));
+  decisionsSeen = key;
+  if (!fresh.length) return;
+  toast(`A mesa precisa da sua decisão sobre ${fresh.map(nameOf).join(', ')}.`, true);
+  try { navigator.vibrate?.([120, 80, 120]); } catch { /* ignora */ }
 }
 
 function connected(id) {
@@ -822,6 +1020,7 @@ function renderModal() {
             <b>${esc(t.name)}</b><span class="small muted">${coin(t.coins)} · ${inf} carta${inf > 1 ? 's' : ''}</span>
           </button>`;
         }).join('')}</div>`;
+      if (m.id === 'extorquir') extra += '<p class="muted small">Leva 2 moedas (ou 1, se o alvo só tiver 1). Quem está sem moedas não aparece.</p>';
     }
     confirm = def.claim ? `${claimText(def.claim)}!` : `Confirmar ${def.name}`;
   }
@@ -1021,19 +1220,14 @@ const NOTICE_MS = 9000;
 const notices = [];
 const noticeState = { timer: null, remaining: 0, startedAt: 0, paused: false, open: false };
 
-function notifyEvents(view) {
+function notifyEvents(view, fresh) {
   if (!view) {
     // Voltou para a sala: descarta cenas pendentes da partida anterior.
-    ui.lastLogN = null;
     notices.length = 0;
     if (noticeState.open) showNextNotice();
     return;
   }
-  const last = view.log.length ? view.log[view.log.length - 1].n : 0;
-  if (ui.lastLogN == null || ui.lastLogN > last) { ui.lastLogN = last; return; }
-  const fresh = view.log.filter((e) => e.n > ui.lastLogN && e.kind);
-  ui.lastLogN = last;
-  for (const e of fresh) {
+  for (const e of (fresh || []).filter((x) => x.kind)) {
     const n = spotlightFor(e, view);
     if (n) notices.push(n);
   }
@@ -1267,17 +1461,16 @@ function askKick(id) {
 }
 
 // Quando provo que tinha a carta, ela volta ao baralho e recebo outra: aviso qual veio.
-function cardSwapNotice(view) {
+function cardSwapNotice(view, fresh) {
   const old = ui.view;
-  if (!view || !old || view.log.length === 0) return;
-  const lastSeen = old.log.length ? old.log[old.log.length - 1].n : 0;
-  const examined = view.log.find((e) => e.n > lastSeen && e.kind === 'examineSwap' && e.data?.target === view.you);
+  if (!view || !old || !fresh?.length) return;
+  const examined = fresh.find((e) => e.kind === 'examineSwap' && e.data?.target === view.you);
   if (examined) {
     const before = old.players.find((p) => p.id === view.you)?.cards[examined.data.index]?.type;
     const got = view.players.find((p) => p.id === view.you)?.cards[examined.data.index]?.type;
     if (before && got) toast(`O Inquisidor mandou trocar: ${art(before)} ${charName(before)} voltou ao baralho e você comprou ${before === got ? `outr${art(got)} ${charName(got)} (veio igual!)` : `${art(got)} ${charName(got)}`}.`, true);
   }
-  const proved = view.log.find((e) => e.n > lastSeen && e.kind === 'challengeLost' && e.data?.claimant === view.you);
+  const proved = fresh.find((e) => e.kind === 'challengeLost' && e.data?.claimant === view.you);
   if (!proved) return;
   const before = old.players.find((p) => p.id === view.you)?.cards ?? [];
   const after = view.players.find((p) => p.id === view.you)?.cards ?? [];
@@ -1289,7 +1482,7 @@ function cardSwapNotice(view) {
 // ---------- histórico ----------
 
 function historyHtml() {
-  const log = ui.view?.log ?? [];
+  const log = ui.logs ?? [];
   let html = '';
   let turn = null;
   for (const e of [...log].reverse()) {
@@ -1339,7 +1532,7 @@ document.addEventListener('visibilitychange', () => setPeek(null));
 document.addEventListener('contextmenu', (e) => { if (e.target.closest('[data-peek]')) e.preventDefault(); });
 document.addEventListener('keydown', (e) => {
   if ((e.key === ' ' || e.key === 'Enter') && e.target.matches?.('[data-peek]')) { e.preventDefault(); setPeek(Number(e.target.dataset.peek)); }
-  if (e.key === 'Escape') { if (!$modal.hidden) closeModal(true); else if (!$sheet.hidden) closeRules(); }
+  if (e.key === 'Escape') { if (reactOpen) setReactOpen(false); else if (!$modal.hidden) closeModal(true); else if (!$sheet.hidden) closeRules(); }
 });
 document.addEventListener('keyup', (e) => { if (e.target.matches?.('[data-peek]')) setPeek(null); });
 
@@ -1373,10 +1566,34 @@ document.addEventListener('click', async (e) => {
     case 'kick': return askKick(id);
     case 'rejoin': {
       const c = loadSavedClient();
-      if (c) { store.set('esdp3.name', c.name); joinGame(c.code, c.name); }
+      if (c) { store.set('esdp3.name', c.name); joinGame(c.code, c.name, true); }
       return;
     }
     case 'forgetClient': clearSavedClient(); return render();
+    case 'reqAccept': {
+      const name = ui.host?.requests.find((r) => r.id === btn.dataset.req)?.name ?? '?';
+      const reqId = btn.dataset.req;
+      return ask({
+        title: `Colocar ${name} no lugar de ${nameOf(id)}?`,
+        body: `<p>${esc(name)} passa a jogar com as cartas e moedas de <b>${esc(nameOf(id))}</b>.${connected(id) ? ' O aparelho que está nesse lugar agora será desligado da partida.' : ''}</p>`,
+        confirm: 'Colocar no lugar',
+        onYes: () => { const err = ui.session?.acceptRequest(reqId, id); if (err) toast(err); },
+      });
+    }
+    case 'reqDeny': return ui.session?.denyRequest(btn.dataset.req);
+    case 'forcePlay': return ask({
+      title: `Jogar por ${nameOf(id)} só desta vez?`,
+      body: '<p>O jogo faz a jogada mais simples por essa pessoa: passa (não duvida, não bloqueia), pega Renda na vez dela, revela a primeira carta ou mantém as cartas na troca. Ela continua na partida.</p>',
+      confirm: 'Jogar por ela',
+      onYes: () => { if (!ui.session?.forcePlay(id)) toast('A mesa já andou.'); },
+    });
+    case 'keepWaiting': return ui.session?.keepWaiting(id);
+    case 'dropPlayer': return ask({
+      title: `Tirar ${nameOf(id)} da partida?`,
+      body: `<p><b>${esc(nameOf(id))}</b> perde as cartas e sai desta partida, e o jogo continua sem essa pessoa. Ela não poderá voltar até a próxima partida.</p>`,
+      confirm: 'Tirar da partida',
+      onYes: () => { if (!ui.session?.dropPlayer(id)) toast('Essa pessoa já não está na partida.'); },
+    });
     case 'start': {
       const err = ui.session.startGame();
       if (err) toast(err);
@@ -1450,11 +1667,10 @@ if (!window.Peer) {
 } else {
   // Convidado que recarregou ou fechou a aba volta automaticamente para a sala.
   // Recarregou esta mesma aba: entra direto. Aba nova: mostra o botão "Voltar para a partida".
-  const again = loadSavedClient();
-  let sameTab = null;
-  try { sameTab = sessionStorage.getItem('esdp3.tab'); } catch { /* ignora */ }
+  let tab = null;
+  try { tab = JSON.parse(sessionStorage.getItem('esdp3.tab') || 'null'); } catch { /* ignora */ }
   const urlCode = new URLSearchParams(location.search).get('sala');
-  if (again && sameTab === again.code && (!urlCode || urlCode.toUpperCase() === again.code)) joinGame(again.code, again.name);
+  if (tab?.code && tab?.name && (!urlCode || urlCode.toUpperCase() === tab.code)) joinGame(tab.code, tab.name, true);
   else render();
 }
 })();

@@ -587,3 +587,117 @@ test('Examinar: contestado com blefe falha; saída do alvo não trava', () => {
   act(u, 'p0', defaultIntent(u, 'p0'));
   assert.equal(u.turn, 1);
 });
+
+test('extorsão: quem tem 1 moeda perde só 1; quem tem 0 não pode ser alvo', () => {
+  const s = setup([['capitao', 'condessa'], ['duque', 'assassino'], ['embaixador', 'capitao']], { coins: [2, 1, 0] });
+  // Alvo com 0 moedas: recusado, e nem aparece na lista de alvos.
+  bad(s, 'p0', { type: 'action', action: 'extorquir', target: 'p2' });
+  const ext = getView(s, 'p0').options.actions.find((a) => a.id === 'extorquir');
+  assert.deepEqual(ext.targets, ['p1']);
+  assert.equal(ext.enabled, true);
+  // Alvo com 1 moeda: leva só 1.
+  act(s, 'p0', { type: 'action', action: 'extorquir', target: 'p1' });
+  act(s, 'p1', { type: 'pass' });
+  act(s, 'p2', { type: 'pass' });
+  act(s, 'p1', { type: 'pass' }); // não bloqueia
+  assert.equal(getPlayer(s, 'p0').coins, 3);
+  assert.equal(getPlayer(s, 'p1').coins, 0);
+  assert.match(s.log.at(-1).text, /extorque 1 moeda de J1 \(era tudo o que tinha\)/);
+});
+
+test('extorsão desabilitada quando ninguém tem moedas', () => {
+  const s = setup([['capitao', 'condessa'], ['duque', 'assassino'], ['embaixador', 'capitao']], { coins: [2, 0, 0] });
+  const ext = getView(s, 'p0').options.actions.find((a) => a.id === 'extorquir');
+  assert.equal(ext.enabled, false);
+  assert.equal(ext.reason, 'Ninguém tem moedas');
+  assert.deepEqual(ext.targets, []);
+});
+
+test('saída tirada pelo anfitrião por queda registra o motivo', () => {
+  const s = setup([['capitao', 'condessa'], ['duque', 'assassino'], ['embaixador', 'capitao']]);
+  forfeit(s, 'p1', { kicked: true, dropped: true });
+  assert.match(s.log.at(-1).text, /J1 caiu e o anfitrião tirou da partida/);
+});
+
+// Todas as jogadas possíveis de todos, inclusive Inquisidor.
+function allMoves(s, r) {
+  const moves = [];
+  for (const p of s.players) {
+    const o = getView(s, p.id).options;
+    if (o.actions) for (const a of o.actions.filter((a) => a.enabled)) {
+      if (a.needsTarget) a.targets.forEach((t) => moves.push([p.id, { type: 'action', action: a.id, target: t }]));
+      else moves.push([p.id, { type: 'action', action: a.id }]);
+    }
+    if (o.respond) {
+      moves.push([p.id, { type: 'pass' }], [p.id, { type: 'pass' }]);
+      if (o.respond.canChallenge) moves.push([p.id, { type: 'challenge' }]);
+      o.respond.blockCards.forEach((c) => moves.push([p.id, { type: 'block', card: c }]));
+    }
+    if (o.reveal) o.reveal.forEach((i) => moves.push([p.id, { type: 'reveal', cardIndex: i }]));
+    if (o.exchange) {
+      const idx = o.exchange.options.map((_, i) => i).sort(() => r() - 0.5).slice(0, o.exchange.keep);
+      moves.push([p.id, { type: 'exchange', keep: idx }]);
+    }
+    if (o.examineShow) o.examineShow.forEach((i) => moves.push([p.id, { type: 'examineShow', cardIndex: i }]));
+    if (o.examineDecide) moves.push([p.id, { type: 'examineDecide', swap: true }], [p.id, { type: 'examineDecide', swap: false }]);
+  }
+  return moves;
+}
+
+test('milhares de partidas com saídas a qualquer momento nunca travam', () => {
+  const r = seeded(2024);
+  let forfeits = 0;
+  for (let g = 0; g < 1500; g++) {
+    const n = 2 + (g % 14);
+    const variant = g % 2 ? 'inquisidor' : 'classico';
+    const s = createGame(Array.from({ length: n }, (_, i) => ({ id: 'p' + i, name: 'J' + i })), { rng: r, variant });
+    const total = totalCards(s);
+    let steps = 0;
+    while (s.phase !== 'gameOver' && steps++ < 3000) {
+      // De vez em quando alguém sai (ou é tirado) no meio de qualquer fase.
+      if (r() < 0.03) {
+        const alive = s.players.filter((p) => !p.left);
+        const who = alive[Math.floor(r() * alive.length)];
+        forfeit(s, who.id, { kicked: r() < 0.5, dropped: r() < 0.5 });
+        forfeits++;
+      } else {
+        const moves = allMoves(s, r);
+        assert.ok(moves.length > 0, `travou na fase ${s.phase} (partida ${g})`);
+        // Todo mundo que a mesa espera tem uma jogada padrão (o "jogar por" do anfitrião funciona).
+        const waiting = s.players.filter((p) => defaultIntent(s, p.id));
+        assert.ok(waiting.length > 0, `ninguém para esperar na fase ${s.phase}`);
+        const [pid, intent] = moves[Math.floor(r() * moves.length)];
+        const res = applyIntent(s, pid, intent, { rng: r });
+        assert.ok(res.ok, res.error);
+      }
+      assert.equal(totalCards(s), total, 'cartas sumiram ou apareceram');
+      assert.ok(s.players.every((p) => Number.isInteger(p.coins) && p.coins >= 0), 'moedas negativas');
+      if (s.phase === 'action') assert.ok(engine.isAlive(engine.currentPlayer(s)), 'vez de quem está fora');
+    }
+    assert.equal(s.phase, 'gameOver', `partida ${g} não terminou`);
+    assert.ok(s.players.filter(engine.isAlive).length <= 1);
+  }
+  assert.ok(forfeits > 500);
+});
+
+test('jogada padrão sempre destrava a mesa, em qualquer fase', () => {
+  const r = seeded(77);
+  for (let g = 0; g < 400; g++) {
+    const n = 2 + (g % 14);
+    const s = createGame(Array.from({ length: n }, (_, i) => ({ id: 'p' + i, name: 'J' + i })), { rng: r, variant: g % 2 ? 'inquisidor' : 'classico' });
+    let steps = 0;
+    while (s.phase !== 'gameOver' && steps++ < 3000) {
+      const moves = allMoves(s, r);
+      // Metade das vezes alguém "trava" e o anfitrião joga por essa pessoa.
+      if (r() < 0.5) {
+        const who = s.players.find((p) => defaultIntent(s, p.id));
+        const res = applyIntent(s, who.id, defaultIntent(s, who.id), { rng: r });
+        assert.ok(res.ok, `jogada padrão falhou na fase ${s.phase}: ${res.error}`);
+      } else {
+        const [pid, intent] = moves[Math.floor(r() * moves.length)];
+        assert.ok(applyIntent(s, pid, intent, { rng: r }).ok);
+      }
+    }
+    assert.equal(s.phase, 'gameOver');
+  }
+});
